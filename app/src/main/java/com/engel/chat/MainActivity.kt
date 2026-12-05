@@ -305,8 +305,10 @@ class MainActivity : Activity() {
                     me = j.optString("me", me)
                     val arr = j.getJSONArray("friends")
                     friends = (0 until arr.length()).map {
-                        val o = arr.getJSONObject(it)
-                        Friend(o.getString("username"), o.optString("last", ""))
+                        // New servers send {username, last}; old ones send just the name
+                        val item = arr.get(it)
+                        if (item is JSONObject) Friend(item.getString("username"), item.optString("last", ""))
+                        else Friend(item.toString(), "")
                     }
                     requests = j.getJSONArray("requests").strings()
                     refreshHomeUi()
