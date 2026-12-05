@@ -1,5 +1,5 @@
 # Chat server. Run in Termux:  python server.py
-import json, os, hashlib, hmac, secrets, threading, re
+import json, os, hashlib, hmac, secrets, threading, re, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -109,8 +109,13 @@ class Handler(BaseHTTPRequestHandler):
         mu = users[me]
 
         if method == "GET" and path == "/overview":
+            def last_msg(f):
+                for m in reversed(db["messages"]):
+                    if {m["from"], m["to"]} == {me, f}:
+                        return m["text"]
+                return ""
             return {"me": mu["username"],
-                    "friends": [users[f]["username"] for f in mu["friends"]],
+                    "friends": [{"username": users[f]["username"], "last": last_msg(f)} for f in mu["friends"]],
                     "requests": [users[r["from"]]["username"] for r in db["requests"] if r["to"] == me]}
 
         if method == "POST" and path == "/friends/add":
@@ -156,7 +161,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise Err(403, "You're not friends with that user")
             if not text:
                 raise Err(400, "Empty message")
-            db["messages"].append({"id": db["next_id"], "from": me, "to": t, "text": text})
+            db["messages"].append({"id": db["next_id"], "from": me, "to": t, "text": text,
+                                   "ts": int(time.time())})
             db["next_id"] += 1
             del db["messages"][:-5000]
             save()
@@ -168,7 +174,7 @@ class Handler(BaseHTTPRequestHandler):
             if t not in mu["friends"]:
                 raise Err(403, "You're not friends with that user")
             return {"messages": [
-                {"id": m["id"], "from": users[m["from"]]["username"], "text": m["text"]}
+                {"id": m["id"], "from": users[m["from"]]["username"], "text": m["text"], "ts": m.get("ts", 0)}
                 for m in db["messages"]
                 if m["id"] > since and {m["from"], m["to"]} == {me, t}]}
 
