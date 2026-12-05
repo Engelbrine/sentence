@@ -9,6 +9,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
@@ -22,6 +23,7 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
@@ -147,9 +149,41 @@ class MainActivity : Activity() {
         banner2.visibility = v
     }
 
-    @Suppress("DEPRECATION")
+    private var ready = false
+
+    private fun showError(trace: String) {
+        val tv = TextView(this)
+        tv.text = "The app hit an error. Please send a screenshot of this:\n\n" + trace.take(2500)
+        tv.textSize = 11f
+        tv.setTextIsSelectable(true)
+        tv.setPadding(dp(16), dp(40), dp(16), dp(16))
+        val sv = ScrollView(this)
+        sv.addView(tv)
+        setContentView(sv)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val crashFile = java.io.File(filesDir, "crash.txt")
+        Thread.setDefaultUncaughtExceptionHandler { _, e ->
+            try { crashFile.writeText(Log.getStackTraceString(e)) } catch (x: Exception) {}
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
+        if (crashFile.exists()) {
+            val trace = crashFile.readText()
+            crashFile.delete()
+            showError(trace)
+            return
+        }
+        try {
+            setup()
+        } catch (e: Throwable) {
+            showError(Log.getStackTraceString(e))
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setup() {
         prefs = getSharedPreferences("chat", MODE_PRIVATE)
         server = prefs.getString("server", "") ?: ""
         token = prefs.getString("token", "") ?: ""
@@ -170,6 +204,7 @@ class MainActivity : Activity() {
         chatView.visibility = View.GONE
         refreshHomeUi()
         refreshServer(force = true)
+        ready = true
     }
 
     // ---------- finding the server ----------
@@ -259,7 +294,7 @@ class MainActivity : Activity() {
     }
 
     private fun poll() {
-        if (token.isEmpty()) return
+        if (!ready || token.isEmpty()) return
         if (server.isEmpty()) { refreshServer(); return }
         val who = chatWith
         if (who == null) {
