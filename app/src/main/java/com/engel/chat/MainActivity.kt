@@ -3,15 +3,18 @@ package com.engel.chat
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 import android.text.InputType
 import android.text.TextUtils
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -34,8 +37,22 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-data class Friend(val name: String, val last: String)
+data class Friend(val name: String, val last: String, val lastFrom: String)
 data class Msg(val id: Int, val from: String, val text: String, val ts: Long)
+
+// Small arrow used by the long-press menu
+private class TriangleView(context: Context, private val color: Int) : View(context) {
+    override fun onDraw(canvas: Canvas) {
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        p.color = color
+        val path = Path()
+        path.moveTo(width.toFloat(), 0f)
+        path.lineTo(width.toFloat(), height.toFloat())
+        path.lineTo(0f, height / 2f)
+        path.close()
+        canvas.drawPath(path, p)
+    }
+}
 
 class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
@@ -56,12 +73,14 @@ class MainActivity : Activity() {
 
     // Home screen
     private lateinit var homeView: FrameLayout
+    private lateinit var bodyView: FrameLayout
     private lateinit var friendAdapter: FriendAdapter
     private lateinit var emptyText: TextView
     private lateinit var bellHolder: FrameLayout
     private lateinit var badge: TextView
     private lateinit var panel: LinearLayout
     private lateinit var banner1: TextView
+    private var menuOverlay: View? = null
 
     // Chat screen
     private lateinit var chatView: LinearLayout
@@ -71,13 +90,21 @@ class MainActivity : Activity() {
     private lateinit var chatAdapter: ChatAdapter
     private lateinit var banner2: TextView
 
+    // Fonts (Montserrat, bundled in assets/fonts)
+    private var fBold: Typeface = Typeface.DEFAULT_BOLD
+    private var fSemi: Typeface = Typeface.DEFAULT_BOLD
+    private var fReg: Typeface = Typeface.DEFAULT
+
     // Palette
     private val cBg = Color.parseColor("#F0F1F3")
     private val cCard = Color.WHITE
     private val cText = Color.parseColor("#1B1D21")
     private val cSub = Color.parseColor("#6B7280")
-    private val cAccent = Color.parseColor("#4F46E5")
+    private val cAccent = Color.parseColor("#5046E5")
     private val cWarn = Color.parseColor("#F59E0B")
+    private val cGray = Color.parseColor("#B3B3B3")
+    private val cDark = Color.parseColor("#737373")
+    private val cCoral = Color.parseColor("#FF5C5C")
 
     private val auto: Boolean
         get() = Config.DIRECT_SERVER.isNotBlank() || Config.ADDRESS_URL.isNotBlank()
@@ -96,21 +123,25 @@ class MainActivity : Activity() {
         setColor(color)
     }
 
-    private fun avatar(name: String, sizeDp: Int): TextView {
-        val palette = intArrayOf(
-            Color.parseColor("#EF4444"), Color.parseColor("#F59E0B"), Color.parseColor("#10B981"),
-            Color.parseColor("#3B82F6"), Color.parseColor("#8B5CF6"), Color.parseColor("#EC4899"),
-            Color.parseColor("#14B8A6")
-        )
-        val tv = TextView(this)
-        tv.text = name.take(1).uppercase()
-        tv.setTextColor(Color.WHITE)
-        tv.gravity = Gravity.CENTER
-        tv.textSize = sizeDp * 0.4f
-        tv.setTypeface(null, Typeface.BOLD)
-        tv.background = circleBg(palette[(name.lowercase().hashCode() and 0x7fffffff) % palette.size])
-        tv.layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
-        return tv
+    private fun loadFonts() {
+        try {
+            fBold = Typeface.createFromAsset(assets, "fonts/Montserrat-Bold.ttf")
+            fSemi = Typeface.createFromAsset(assets, "fonts/Montserrat-SemiBold.ttf")
+            fReg = Typeface.createFromAsset(assets, "fonts/Montserrat-Regular.ttf")
+        } catch (e: Exception) {
+        }
+    }
+
+    // Black circle with a white person (profile pictures can come later)
+    private fun avatar(name: String, sizeDp: Int): ImageView {
+        val iv = ImageView(this)
+        iv.setImageResource(R.drawable.ic_person)
+        iv.scaleType = ImageView.ScaleType.FIT_CENTER
+        val p = dp(sizeDp) / 5
+        iv.setPadding(p, p, p, p)
+        iv.background = circleBg(Color.BLACK)
+        iv.layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        return iv
     }
 
     private fun pill(label: String, filled: Boolean, onClick: () -> Unit): TextView {
@@ -118,7 +149,7 @@ class MainActivity : Activity() {
         t.text = label
         t.textSize = 14f
         t.gravity = Gravity.CENTER
-        t.setTypeface(null, Typeface.BOLD)
+        t.typeface = fBold
         t.setPadding(dp(18), dp(8), dp(18), dp(8))
         if (filled) {
             t.setTextColor(Color.WHITE)
@@ -135,6 +166,7 @@ class MainActivity : Activity() {
         val b = TextView(this)
         b.text = "Reconnecting\u2026"
         b.textSize = 13f
+        b.typeface = fSemi
         b.setTextColor(Color.WHITE)
         b.gravity = Gravity.CENTER
         b.setPadding(0, dp(6), 0, dp(6))
@@ -147,6 +179,12 @@ class MainActivity : Activity() {
         val v = if (online) View.GONE else View.VISIBLE
         banner1.visibility = v
         banner2.visibility = v
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setBars(top: Int, bottom: Int) {
+        window.statusBarColor = top
+        window.navigationBarColor = bottom
     }
 
     private var ready = false
@@ -188,9 +226,9 @@ class MainActivity : Activity() {
         server = prefs.getString("server", "") ?: ""
         token = prefs.getString("token", "") ?: ""
         me = prefs.getString("me", "") ?: ""
+        loadFonts()
 
-        window.statusBarColor = cBg
-        window.navigationBarColor = cBg
+        setBars(cGray, cGray)
         window.decorView.systemUiVisibility =
             View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
 
@@ -305,10 +343,14 @@ class MainActivity : Activity() {
                     me = j.optString("me", me)
                     val arr = j.getJSONArray("friends")
                     friends = (0 until arr.length()).map {
-                        // New servers send {username, last}; old ones send just the name
+                        // New servers send objects; old ones send just the name
                         val item = arr.get(it)
-                        if (item is JSONObject) Friend(item.getString("username"), item.optString("last", ""))
-                        else Friend(item.toString(), "")
+                        if (item is JSONObject) Friend(
+                            item.getString("username"),
+                            item.optString("last", ""),
+                            item.optString("last_from", "")
+                        )
+                        else Friend(item.toString(), "", "")
                     }
                     requests = j.getJSONArray("requests").strings()
                     refreshHomeUi()
@@ -339,43 +381,89 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------- home screen ----------
+    // ---------- chats screen ----------
+
+    // One pill-shaped chat row; rows alternate light/dark gray
+    private fun buildRow(index: Int, f: Friend): FrameLayout {
+        val dark = index % 2 == 1
+
+        val name = TextView(this)
+        name.text = f.name
+        name.textSize = 21f
+        name.typeface = fBold
+        name.setTextColor(Color.WHITE)
+        name.maxLines = 1
+        name.ellipsize = TextUtils.TruncateAt.END
+
+        var pText = ""
+        var pColor = Color.WHITE
+        when {
+            f.last.isEmpty() -> { pText = "No messages yet"; pColor = Color.parseColor("#EDEDED") }
+            f.lastFrom.isEmpty() -> pText = f.last
+            f.lastFrom.equals(me, ignoreCase = true) -> {
+                pText = "You: " + f.last
+                pColor = if (dark) Color.parseColor("#B9B4FF") else cAccent
+            }
+            else -> { pText = f.name + ": " + f.last; pColor = cCoral }
+        }
+        val last = TextView(this)
+        last.text = pText.replace("\n", " ")
+        last.textSize = 15f
+        last.typeface = fSemi
+        last.setTextColor(pColor)
+        last.maxLines = 1
+        last.ellipsize = TextUtils.TruncateAt.END
+
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.addView(name)
+        col.addView(last)
+
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.HORIZONTAL
+        card.gravity = Gravity.CENTER_VERTICAL
+        card.minimumHeight = dp(70)
+        card.setPadding(dp(16), dp(10), dp(20), dp(10))
+        card.background = roundBg(if (dark) cDark else cGray, 40)
+        card.addView(avatar(f.name, 44))
+        card.addView(col, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(12), 0, 0, 0) })
+
+        val outer = FrameLayout(this)
+        outer.setPadding(dp(12), dp(5), dp(12), dp(5))
+        outer.addView(card, FrameLayout.LayoutParams(-1, -2))
+        return outer
+    }
 
     private inner class FriendAdapter : BaseAdapter() {
         override fun getCount() = friends.size
         override fun getItem(position: Int): Any = friends[position]
         override fun getItemId(position: Int) = position.toLong()
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val f = friends[position]
-            val name = TextView(this@MainActivity)
-            name.text = f.name
-            name.textSize = 17f
-            name.setTextColor(cText)
-            name.setTypeface(null, Typeface.BOLD)
-            val last = TextView(this@MainActivity)
-            last.text = if (f.last.isEmpty()) "Say hi \uD83D\uDC4B" else f.last
-            last.textSize = 14f
-            last.setTextColor(cSub)
-            last.maxLines = 1
-            last.ellipsize = TextUtils.TruncateAt.END
-            val col = LinearLayout(this@MainActivity)
-            col.orientation = LinearLayout.VERTICAL
-            col.addView(name)
-            col.addView(last)
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View =
+            buildRow(position, friends[position])
+    }
 
-            val card = LinearLayout(this@MainActivity)
-            card.orientation = LinearLayout.HORIZONTAL
-            card.gravity = Gravity.CENTER_VERTICAL
-            card.setPadding(dp(14), dp(12), dp(14), dp(12))
-            card.background = roundBg(cCard, 18)
-            card.addView(avatar(f.name, 48))
-            card.addView(col, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(14), 0, 0, 0) })
+    private fun navIcon(res: Int): ImageView {
+        val iv = ImageView(this)
+        iv.setImageResource(res)
+        return iv
+    }
 
-            val outer = FrameLayout(this@MainActivity)
-            outer.setPadding(dp(16), dp(5), dp(16), dp(5))
-            outer.addView(card, FrameLayout.LayoutParams(-1, -2))
-            return outer
-        }
+    private fun navSlot(content: View, sizeDp: Int, active: Boolean, onClick: () -> Unit): LinearLayout {
+        val slot = LinearLayout(this)
+        slot.orientation = LinearLayout.VERTICAL
+        slot.gravity = Gravity.CENTER
+        slot.addView(content, LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)))
+        val ind = View(this)
+        ind.background = roundBg(cAccent, 4)
+        ind.visibility = if (active) View.VISIBLE else View.INVISIBLE
+        slot.addView(ind, LinearLayout.LayoutParams(dp(18), dp(7)).apply { setMargins(0, dp(2), 0, 0) })
+        slot.setOnClickListener { onClick() }
+        return slot
+    }
+
+    private fun togglePanel() {
+        panel.visibility = if (panel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        renderPanel()
     }
 
     private fun buildHome() {
@@ -383,81 +471,96 @@ class MainActivity : Activity() {
         val col = LinearLayout(this)
         col.orientation = LinearLayout.VERTICAL
 
+        // Top bar
         val titleView = TextView(this)
         titleView.text = "Chats"
-        titleView.textSize = 30f
-        titleView.setTextColor(cText)
-        titleView.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
-        titleView.setOnLongClickListener { showMenu(); true }
-
-        val bell = ImageButton(this)
-        bell.setImageResource(R.drawable.ic_bell)
-        bell.scaleType = ImageView.ScaleType.CENTER
-        bell.background = circleBg(cCard)
-        bell.setOnClickListener {
-            panel.visibility = if (panel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            renderPanel()
-        }
-        badge = TextView(this)
-        badge.textSize = 11f
-        badge.setTextColor(Color.WHITE)
-        badge.gravity = Gravity.CENTER
-        badge.minWidth = dp(18)
-        badge.background = circleBg(Color.parseColor("#EF4444"))
-        bellHolder = FrameLayout(this)
-        bellHolder.addView(bell, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
-        bellHolder.addView(badge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply { setMargins(0, dp(2), dp(2), 0) })
-
+        titleView.textSize = 32f
+        titleView.typeface = fBold
+        titleView.setTextColor(cAccent)
+        val more = ImageButton(this)
+        more.setImageResource(R.drawable.ic_more)
+        more.scaleType = ImageView.ScaleType.CENTER
+        more.background = null
+        more.setOnClickListener { showMenu() }
         val bar = LinearLayout(this)
         bar.orientation = LinearLayout.HORIZONTAL
         bar.gravity = Gravity.CENTER_VERTICAL
-        bar.setPadding(dp(20), dp(14), dp(14), dp(10))
+        bar.setBackgroundColor(cGray)
+        bar.setPadding(dp(16), dp(6), dp(4), dp(6))
         bar.addView(titleView, LinearLayout.LayoutParams(0, -2, 1f))
-        bar.addView(bellHolder, LinearLayout.LayoutParams(dp(52), dp(52)))
+        bar.addView(more, LinearLayout.LayoutParams(dp(48), dp(48)))
         col.addView(bar)
 
         banner1 = makeBanner()
         col.addView(banner1)
 
+        // Chat list
         friendAdapter = FriendAdapter()
         val list = ListView(this)
         list.adapter = friendAdapter
         list.divider = null
         list.setSelector(android.R.color.transparent)
         list.clipToPadding = false
-        list.setPadding(0, dp(4), 0, dp(100))
+        list.setPadding(0, dp(10), 0, dp(10))
         list.setOnItemClickListener { _, _, pos, _ -> openChat(friends[pos].name) }
+        list.setOnItemLongClickListener { _, view, pos, _ ->
+            showFriendMenu(pos, view)
+            true
+        }
         emptyText = TextView(this)
         emptyText.gravity = Gravity.CENTER
         emptyText.textSize = 16f
+        emptyText.typeface = fSemi
         emptyText.setTextColor(cSub)
         emptyText.setLineSpacing(0f, 1.3f)
-        val body = FrameLayout(this)
-        body.addView(list, FrameLayout.LayoutParams(-1, -1))
-        body.addView(emptyText, FrameLayout.LayoutParams(-1, -1))
-        col.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
+        bodyView = FrameLayout(this)
+        bodyView.setBackgroundColor(Color.WHITE)
+        bodyView.addView(list, FrameLayout.LayoutParams(-1, -1))
+        bodyView.addView(emptyText, FrameLayout.LayoutParams(-1, -1))
+        col.addView(bodyView, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        // Bottom navigation
+        badge = TextView(this)
+        badge.textSize = 10f
+        badge.typeface = fBold
+        badge.setTextColor(Color.WHITE)
+        badge.gravity = Gravity.CENTER
+        badge.minWidth = dp(16)
+        badge.background = circleBg(Color.parseColor("#EF4444"))
+        bellHolder = FrameLayout(this)
+        bellHolder.addView(navIcon(R.drawable.ic_nav_bell), FrameLayout.LayoutParams(-1, -1))
+        bellHolder.addView(badge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply { setMargins(0, 0, 0, 0) })
+
+        val add = ImageView(this)
+        add.setImageResource(R.drawable.ic_plus)
+        add.scaleType = ImageView.ScaleType.CENTER
+        add.background = circleBg(cAccent)
+
+        val nav = LinearLayout(this)
+        nav.orientation = LinearLayout.HORIZONTAL
+        nav.gravity = Gravity.CENTER
+        nav.setBackgroundColor(cGray)
+        nav.addView(navSlot(navIcon(R.drawable.ic_nav_chat), 30, true) { }, LinearLayout.LayoutParams(0, dp(64), 1f))
+        nav.addView(navSlot(navIcon(R.drawable.ic_nav_people), 30, false) { toast("Friends page is coming soon") }, LinearLayout.LayoutParams(0, dp(64), 1f))
+        nav.addView(navSlot(add, 44, false) { if (token.isEmpty()) showSignup() else showAddFriend() }, LinearLayout.LayoutParams(0, dp(64), 1f))
+        nav.addView(navSlot(bellHolder, 30, false) { togglePanel() }, LinearLayout.LayoutParams(0, dp(64), 1f))
+        nav.addView(navSlot(navIcon(R.drawable.ic_nav_person), 30, false) { toast("Profile is coming soon") }, LinearLayout.LayoutParams(0, dp(64), 1f))
+        col.addView(nav)
+
         homeView.addView(col, FrameLayout.LayoutParams(-1, -1))
 
-        val fab = ImageButton(this)
-        fab.setImageResource(R.drawable.ic_plus)
-        fab.scaleType = ImageView.ScaleType.CENTER
-        fab.background = circleBg(cAccent)
-        fab.elevation = dp(6).toFloat()
-        fab.setOnClickListener { if (token.isEmpty()) showSignup() else showAddFriend() }
-        homeView.addView(fab, FrameLayout.LayoutParams(dp(62), dp(62), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(22), dp(26)) })
-
+        // Friend request panel (drops down from the top right)
         panel = LinearLayout(this)
         panel.orientation = LinearLayout.VERTICAL
         panel.setPadding(dp(16), dp(14), dp(16), dp(10))
         panel.background = roundBg(cCard, 20)
         panel.elevation = dp(12).toFloat()
         panel.visibility = View.GONE
-        homeView.addView(panel, FrameLayout.LayoutParams(dp(300), -2, Gravity.TOP or Gravity.END).apply { setMargins(0, dp(72), dp(12), 0) })
+        homeView.addView(panel, FrameLayout.LayoutParams(dp(300), -2, Gravity.TOP or Gravity.END).apply { setMargins(0, dp(66), dp(12), 0) })
     }
 
     private fun refreshHomeUi() {
         val loggedIn = token.isNotEmpty()
-        bellHolder.visibility = if (loggedIn) View.VISIBLE else View.GONE
         badge.visibility = if (requests.isEmpty()) View.GONE else View.VISIBLE
         badge.text = requests.size.toString()
         friendAdapter.notifyDataSetChanged()
@@ -475,12 +578,13 @@ class MainActivity : Activity() {
         head.text = "Friend requests"
         head.textSize = 16f
         head.setTextColor(cText)
-        head.setTypeface(null, Typeface.BOLD)
+        head.typeface = fBold
         head.setPadding(0, 0, 0, dp(8))
         panel.addView(head)
         if (requests.isEmpty()) {
             val t = TextView(this)
             t.text = "Nothing new"
+            t.typeface = fSemi
             t.setTextColor(cSub)
             t.setPadding(0, dp(4), 0, dp(8))
             panel.addView(t)
@@ -491,10 +595,11 @@ class MainActivity : Activity() {
             label.text = name
             label.textSize = 16f
             label.setTextColor(cText)
-            label.setTypeface(null, Typeface.BOLD)
+            label.typeface = fBold
             val sub = TextView(this)
             sub.text = "wants to add you"
             sub.textSize = 13f
+            sub.typeface = fSemi
             sub.setTextColor(cSub)
             val who = LinearLayout(this)
             who.orientation = LinearLayout.VERTICAL
@@ -526,6 +631,101 @@ class MainActivity : Activity() {
         requests = requests.filter { it != name }
         refreshHomeUi()
         api("POST", "/requests/respond", JSONObject().put("username", name).put("accept", accept)) { _, _ -> poll() }
+    }
+
+    // ---------- long-press menu on a chat ----------
+
+    private fun dismissMenu() {
+        menuOverlay?.let { bodyView.removeView(it) }
+        menuOverlay = null
+    }
+
+    private fun showFriendMenu(pos: Int, row: View) {
+        dismissMenu()
+        val f = friends[pos]
+
+        val overlay = FrameLayout(this)
+        overlay.setBackgroundColor(Color.parseColor("#B8000000"))
+        overlay.isClickable = true
+        overlay.setOnClickListener { dismissMenu() }
+
+        // Keep the pressed row bright on top of the dimmed list
+        val rl = IntArray(2)
+        row.getLocationOnScreen(rl)
+        val bl = IntArray(2)
+        bodyView.getLocationOnScreen(bl)
+        val rowTop = rl[1] - bl[1]
+        overlay.addView(buildRow(pos, f), FrameLayout.LayoutParams(row.width, row.height).apply { topMargin = rowTop })
+
+        // The menu card
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.VERTICAL
+        card.setPadding(dp(14), dp(6), dp(14), dp(14))
+        card.background = GradientDrawable().apply {
+            setColor(Color.WHITE)
+            cornerRadius = dp(26).toFloat()
+            setStroke(dp(4), cAccent)
+        }
+        fun entry(label: String, color: Int) {
+            val t = TextView(this)
+            t.text = label
+            t.textSize = 17f
+            t.typeface = fBold
+            t.setTextColor(color)
+            t.gravity = Gravity.CENTER
+            t.setPadding(0, dp(12), 0, dp(12))
+            t.setOnClickListener {
+                dismissMenu()
+                toast("$label is coming soon")
+            }
+            card.addView(t)
+            val line = View(this)
+            line.setBackgroundColor(cAccent)
+            card.addView(line, LinearLayout.LayoutParams(-1, dp(3)))
+        }
+        entry("Unfriend", Color.parseColor("#FF6B6B"))
+        entry("Profile", Color.BLACK)
+        entry("Notifications", Color.BLACK)
+        entry("Block", Color.parseColor("#FF0000"))
+        val nameT = TextView(this)
+        nameT.text = f.name
+        nameT.textSize = 24f
+        nameT.typeface = fBold
+        nameT.setTextColor(Color.BLACK)
+        nameT.gravity = Gravity.CENTER
+        nameT.maxLines = 1
+        nameT.ellipsize = TextUtils.TruncateAt.END
+        nameT.setPadding(0, dp(14), 0, 0)
+        card.addView(nameT)
+
+        val screenW = resources.displayMetrics.widthPixels
+        val cardW = (screenW * 0.46f).toInt()
+        card.measure(
+            View.MeasureSpec.makeMeasureSpec(cardW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val ch = card.measuredHeight
+        val rowCenter = rowTop + row.height / 2
+        val cardTop = (rowCenter - ch / 2).coerceIn(dp(8), maxOf(dp(8), bodyView.height - ch - dp(8)))
+        val cardLeft = screenW - cardW - dp(22)
+        overlay.addView(card, FrameLayout.LayoutParams(cardW, ch).apply {
+            leftMargin = cardLeft
+            topMargin = cardTop
+        })
+
+        // Arrow pointing at the pressed row
+        val aw = dp(26)
+        val ah = dp(40)
+        val lo = cardTop + dp(30)
+        val hi = maxOf(lo, cardTop + ch - dp(30) - ah)
+        val arrowTop = (rowCenter - ah / 2).coerceIn(lo, hi)
+        overlay.addView(TriangleView(this, cAccent), FrameLayout.LayoutParams(aw, ah).apply {
+            leftMargin = cardLeft - aw + dp(3)
+            topMargin = arrowTop
+        })
+
+        bodyView.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        menuOverlay = overlay
     }
 
     // ---------- dialogs ----------
@@ -680,7 +880,7 @@ class MainActivity : Activity() {
         dlg.show()
     }
 
-    // Long-press the "Chats" title
+    // The three-dot menu
     private fun showMenu() {
         val items = ArrayList<String>()
         if (token.isNotEmpty()) items.add("Log out")
@@ -719,11 +919,12 @@ class MainActivity : Activity() {
         requests = listOf()
         prefs.edit().remove("token").remove("me").apply()
         panel.visibility = View.GONE
+        dismissMenu()
         closeChat()
         refreshHomeUi()
     }
 
-    // ---------- chat screen ----------
+    // ---------- chat screen (unchanged for now) ----------
 
     private inner class ChatAdapter : BaseAdapter() {
         override fun getCount() = msgs.size
@@ -833,6 +1034,7 @@ class MainActivity : Activity() {
     }
 
     private fun openChat(name: String) {
+        dismissMenu()
         chatWith = name
         lastId = 0
         msgs.clear()
@@ -843,6 +1045,7 @@ class MainActivity : Activity() {
         panel.visibility = View.GONE
         homeView.visibility = View.GONE
         chatView.visibility = View.VISIBLE
+        setBars(cBg, cBg)
         poll()
     }
 
@@ -852,12 +1055,14 @@ class MainActivity : Activity() {
             .hideSoftInputFromWindow(chatView.windowToken, 0)
         chatView.visibility = View.GONE
         homeView.visibility = View.VISIBLE
+        setBars(cGray, cGray)
         poll()
     }
 
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
         when {
+            menuOverlay != null -> dismissMenu()
             panel.visibility == View.VISIBLE -> panel.visibility = View.GONE
             chatWith != null -> closeChat()
             else -> super.onBackPressed()
