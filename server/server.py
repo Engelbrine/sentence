@@ -1,0 +1,183 @@
+# Chat server. Run in Termux:  python server.py
+import json, os, hashlib, hmac, secrets, threading, re
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
+
+PORT = int(os.environ.get("PORT", 8080))
+DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.json")
+lock = threading.Lock()
+
+
+def load():
+    if os.path.exists(DB_FILE):
+        with open(DB_FILE) as f:
+            return json.load(f)
+    return {"users": {}, "requests": [], "messages": [], "next_id": 1}
+
+
+db = load()
+
+
+def save():
+    tmp = DB_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(db, f)
+    os.replace(tmp, DB_FILE)
+
+
+def hash_pw(pw, salt_hex):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt_hex), 100000).hex()
+
+
+class Err(Exception):
+    def __init__(self, code, msg):
+        self.code, self.msg = code, msg
+
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, code, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def current_user(self):
+        auth = self.headers.get("Authorization", "")
+        tok = auth[7:] if auth.startswith("Bearer ") else ""
+        if tok:
+            for key, u in db["users"].items():
+                if hmac.compare_digest(u["token"], tok):
+                    return key
+        raise Err(401, "Not logged in")
+
+    def handle_req(self, method):
+        u = urlparse(self.path)
+        try:
+            body = {}
+            if method == "POST":
+                n = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(n) or b"{}")
+                if not isinstance(body, dict):
+                    raise Err(400, "Bad request")
+            with lock:
+                result = self.route(method, u.path, parse_qs(u.query), body)
+            self.reply(200, result)
+        except Err as e:
+            self.reply(e.code, {"error": e.msg})
+        except Exception:
+            self.reply(400, {"error": "Bad request"})
+
+    def do_GET(self):
+        self.handle_req("GET")
+
+    def do_POST(self):
+        self.handle_req("POST")
+
+    def route(self, method, path, q, body):
+        users = db["users"]
+
+        if method == "POST" and path == "/signup":
+            email = str(body.get("email", "")).strip().lower()
+            name = str(body.get("username", "")).strip()
+            pw = str(body.get("password", ""))
+            if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+                raise Err(400, "Enter a valid email")
+            if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", name):
+                raise Err(400, "Username: 3-20 letters, numbers or _")
+            if len(pw) < 6:
+                raise Err(400, "Password must be at least 6 characters")
+            if name.lower() in users:
+                raise Err(409, "That username is already taken")
+            if any(u["email"] == email for u in users.values()):
+                raise Err(409, "That email already has an account")
+            salt, tok = secrets.token_hex(16), secrets.token_hex(32)
+            users[name.lower()] = {"username": name, "email": email, "salt": salt,
+                                   "hash": hash_pw(pw, salt), "token": tok, "friends": []}
+            save()
+            return {"token": tok, "username": name}
+
+        if method == "POST" and path == "/login":
+            u = users.get(str(body.get("username", "")).strip().lower())
+            pw = str(body.get("password", ""))
+            if not u or not hmac.compare_digest(u["hash"], hash_pw(pw, u["salt"])):
+                raise Err(401, "Wrong username or password")
+            return {"token": u["token"], "username": u["username"]}
+
+        me = self.current_user()
+        mu = users[me]
+
+        if method == "GET" and path == "/overview":
+            return {"me": mu["username"],
+                    "friends": [users[f]["username"] for f in mu["friends"]],
+                    "requests": [users[r["from"]]["username"] for r in db["requests"] if r["to"] == me]}
+
+        if method == "POST" and path == "/friends/add":
+            t = str(body.get("username", "")).strip().lower()
+            if t not in users:
+                raise Err(404, "No user with that username")
+            if t == me:
+                raise Err(400, "That's you!")
+            if t in mu["friends"]:
+                raise Err(400, "Already friends")
+            reqs = db["requests"]
+            if any(r["from"] == me and r["to"] == t for r in reqs):
+                raise Err(400, "Request already sent")
+            incoming = [r for r in reqs if r["from"] == t and r["to"] == me]
+            if incoming:  # they already asked us: just connect
+                reqs.remove(incoming[0])
+                mu["friends"].append(t)
+                users[t]["friends"].append(me)
+                save()
+                return {"message": "You're now friends"}
+            reqs.append({"from": me, "to": t})
+            save()
+            return {"message": "Request sent"}
+
+        if method == "POST" and path == "/requests/respond":
+            t = str(body.get("username", "")).strip().lower()
+            match = [r for r in db["requests"] if r["from"] == t and r["to"] == me]
+            if not match:
+                raise Err(404, "No such request")
+            db["requests"].remove(match[0])
+            if body.get("accept"):
+                if t not in mu["friends"]:
+                    mu["friends"].append(t)
+                if me not in users[t]["friends"]:
+                    users[t]["friends"].append(me)
+            save()
+            return {"ok": True}
+
+        if method == "POST" and path == "/send":
+            t = str(body.get("to", "")).strip().lower()
+            text = str(body.get("text", "")).strip()[:1000]
+            if t not in mu["friends"]:
+                raise Err(403, "You're not friends with that user")
+            if not text:
+                raise Err(400, "Empty message")
+            db["messages"].append({"id": db["next_id"], "from": me, "to": t, "text": text})
+            db["next_id"] += 1
+            del db["messages"][:-5000]
+            save()
+            return {"ok": True}
+
+        if method == "GET" and path == "/messages":
+            t = q.get("with", [""])[0].lower()
+            since = int(q.get("since", ["0"])[0])
+            if t not in mu["friends"]:
+                raise Err(403, "You're not friends with that user")
+            return {"messages": [
+                {"id": m["id"], "from": users[m["from"]]["username"], "text": m["text"]}
+                for m in db["messages"]
+                if m["id"] > since and {m["from"], m["to"]} == {me, t}]}
+
+        raise Err(404, "Not found")
+
+    def log_message(self, *a):
+        pass
+
+
+if __name__ == "__main__":
+    print(f"Chat server running on port {PORT}")
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
