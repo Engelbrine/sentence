@@ -112,10 +112,11 @@ class Handler(BaseHTTPRequestHandler):
             def last_msg(f):
                 for m in reversed(db["messages"]):
                     if {m["from"], m["to"]} == {me, f}:
-                        return m["text"]
-                return ""
+                        return m["text"], users[m["from"]]["username"]
+                return "", ""
             return {"me": mu["username"],
-                    "friends": [{"username": users[f]["username"], "last": last_msg(f)} for f in mu["friends"]],
+                    "friends": [{"username": users[f]["username"], "last": last_msg(f)[0],
+                                 "last_from": last_msg(f)[1]} for f in mu["friends"]],
                     "requests": [users[r["from"]]["username"] for r in db["requests"] if r["to"] == me]}
 
         if method == "POST" and path == "/friends/add":
