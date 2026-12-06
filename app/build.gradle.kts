@@ -12,7 +12,7 @@ android {
 
     defaultConfig {
         applicationId = "com.engel.chat"
-        minSdk = 24
+        minSdk = 26
         targetSdk = 34
         versionCode = runNumber
         versionName = "1.$runNumber"
