@@ -150,6 +150,81 @@ def add_note(key, note):
     del lst[:-30]
 
 
+AVATAR_DIR = os.path.join(HERE, "avatars")
+os.makedirs(AVATAR_DIR, exist_ok=True)
+NAME_COOLDOWN = 14 * 24 * 3600   # seconds between username changes
+
+
+def now():
+    """Real (wall-clock) time. If the phone's clock ever goes backwards we
+    never go back with it, so waiting periods can't be stretched."""
+    t = time.time()
+    hw = db.get("clock_hw", 0)
+    if t < hw:
+        return hw
+    db["clock_hw"] = t
+    return t
+
+
+def name_wait(u):
+    """Seconds until this user may change their username again.
+    Based on saved dates, so time the server was switched off still counts."""
+    base = u.get("name_changed") or u.get("created")
+    if not base:
+        return 0          # accounts from before this feature can change once
+    return max(0, int(base + NAME_COOLDOWN - now()))
+
+
+def human_wait(sec):
+    d, rem = divmod(int(sec), 86400)
+    h = rem // 3600
+    if d >= 1:
+        text = "%d day%s" % (d, "" if d == 1 else "s")
+        if h:
+            text += " and %d hour%s" % (h, "" if h == 1 else "s")
+        return text
+    if h >= 1:
+        return "%d hour%s" % (h, "" if h == 1 else "s")
+    return "less than an hour"
+
+
+def rename_user(old, new_name):
+    users = db["users"]
+    new = new_name.lower()
+    old_display = users[old]["username"]
+    users[old]["username"] = new_name
+    for u in users.values():
+        for n in u.get("notes", []):
+            if n.get("by") == old_display:
+                n["by"] = new_name
+    if new == old:
+        return
+    users[new] = users.pop(old)
+    for u in users.values():
+        u["friends"] = [new if f == old else f for f in u["friends"]]
+    for r in db["requests"]:
+        if r["from"] == old:
+            r["from"] = new
+        if r["to"] == old:
+            r["to"] = new
+    for m in db["messages"]:
+        if m["from"] == old:
+            m["from"] = new
+        if m["to"] == old:
+            m["to"] = new
+    for g in db["groups"].values():
+        g["members"] = [new if k == old else k for k in g["members"]]
+        if g.get("owner") == old:
+            g["owner"] = new
+    for m in db["gmessages"]:
+        if m["from"] == old:
+            m["from"] = new
+    try:
+        os.replace(os.path.join(AVATAR_DIR, old + ".jpg"), os.path.join(AVATAR_DIR, new + ".jpg"))
+    except OSError:
+        pass
+
+
 class Err(Exception):
     def __init__(self, code, msg):
         self.code, self.msg = code, msg
@@ -179,6 +254,8 @@ class Handler(BaseHTTPRequestHandler):
             body = {}
             if method == "POST":
                 n = int(self.headers.get("Content-Length", 0))
+                if n > 1000000:
+                    raise Err(413, "Too big")
                 body = json.loads(self.rfile.read(n) or b"{}")
                 if not isinstance(body, dict):
                     raise Err(400, "Bad request")
@@ -193,7 +270,16 @@ class Handler(BaseHTTPRequestHandler):
                         or result["requests"] or time.time() >= deadline):
                     break
                 time.sleep(1)
-            self.reply(200, result)
+            if "_bytes" in result:
+                data = result["_bytes"]
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "max-age=31536000")
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                self.reply(200, result)
         except Err as e:
             self.reply(e.code, {"error": e.msg})
         except Exception:
@@ -224,7 +310,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Err(409, "That email already has an account")
             salt, tok = secrets.token_hex(16), secrets.token_hex(32)
             users[name.lower()] = {"username": name, "email": email, "salt": salt,
-                                   "hash": hash_pw(pw, salt), "token": tok, "friends": []}
+                                   "hash": hash_pw(pw, salt), "token": tok, "friends": [], "created": int(now())}
             save()
             return {"token": tok, "username": name}
 
@@ -266,8 +352,59 @@ class Handler(BaseHTTPRequestHandler):
                     "system_text": sysm[-1]["text"] if sysm else "",
                     "notes": mu.get("notes", []),
                     "friends": [{"username": users[f]["username"], "last": last_msg(f)[0],
-                                 "last_from": last_msg(f)[1]} for f in mu["friends"]],
+                                 "last_from": last_msg(f)[1],
+                                 "avatar_v": users[f].get("avatar_v", 0)} for f in mu["friends"]],
+                    "profile": {"bio": mu.get("bio", ""), "status": mu.get("status", ""),
+                                "avatar_v": mu.get("avatar_v", 0), "name_wait": name_wait(mu), "stars": 0},
                     "requests": [users[r["from"]]["username"] for r in db["requests"] if r["to"] == me]}
+
+        if method == "GET" and path == "/avatar":
+            key = q.get("user", [""])[0].strip().lower()
+            u = users.get(key)
+            if not u or not u.get("avatar_v"):
+                raise Err(404, "No avatar")
+            try:
+                with open(os.path.join(AVATAR_DIR, key + ".jpg"), "rb") as f:
+                    return {"_bytes": f.read()}
+            except OSError:
+                raise Err(404, "No avatar")
+
+        if method == "POST" and path == "/me/avatar":
+            try:
+                raw = base64.b64decode(str(body.get("image", "")))
+            except Exception:
+                raise Err(400, "Bad image")
+            if len(raw) < 100 or len(raw) > 400000 or raw[:2] != b"\xff\xd8":
+                raise Err(400, "Use a JPEG photo under 400 KB")
+            with open(os.path.join(AVATAR_DIR, me + ".jpg"), "wb") as f:
+                f.write(raw)
+            mu["avatar_v"] = mu.get("avatar_v", 0) + 1
+            save()
+            return {"v": mu["avatar_v"]}
+
+        if method == "POST" and path == "/me/profile":
+            if "bio" in body:
+                mu["bio"] = str(body["bio"]).strip()[:200]
+            if "status" in body:
+                mu["status"] = str(body["status"]).strip()[:40]
+            save()
+            return {"ok": True}
+
+        if method == "POST" and path == "/me/username":
+            wait = name_wait(mu)
+            if wait > 0:
+                raise Err(429, "You can change your username again in " + human_wait(wait))
+            new = str(body.get("username", "")).strip()
+            if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", new):
+                raise Err(400, "Username: 3-20 letters, numbers or _")
+            if new == mu["username"]:
+                raise Err(400, "That's already your username")
+            if new.lower() != me and new.lower() in users:
+                raise Err(409, "That username is already taken")
+            rename_user(me, new)
+            db["users"][new.lower()]["name_changed"] = int(now())
+            save()
+            return {"username": new}
 
         if method == "GET" and path == "/system":
             since = int(q.get("since", ["0"])[0])
@@ -291,7 +428,8 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 status = ("friend" if k in mu["friends"] else "sent" if k in sent
                           else "incoming" if k in got else "none")
-                found.append((0 if k.startswith(qs) else 1, k, {"username": u["username"], "status": status}))
+                found.append((0 if k.startswith(qs) else 1, k, {"username": u["username"], "status": status,
+                                                       "avatar_v": u.get("avatar_v", 0)}))
             found.sort(key=lambda x: (x[0], x[1]))
             return {"users": [f[2] for f in found[:20]]}
 
@@ -501,6 +639,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    def heartbeat():
+        while True:
+            time.sleep(300)
+            with lock:
+                now()
+                save()
+    threading.Thread(target=heartbeat, daemon=True).start()
     print("Push notifications:", "ON" if SA else "OFF (add service-account.json to turn them on)")
     print(f"Chat server running on port {PORT}")
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
