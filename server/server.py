@@ -61,8 +61,17 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(n) or b"{}")
                 if not isinstance(body, dict):
                     raise Err(400, "Bad request")
-            with lock:
-                result = self.route(method, u.path, parse_qs(u.query), body)
+            q = parse_qs(u.query)
+            deadline = time.time()
+            if u.path == "/notifications" and int(q.get("since", ["-1"])[0]) >= 0:
+                deadline += min(int(q.get("wait", ["0"])[0]), 30)   # long-poll
+            while True:
+                with lock:
+                    result = self.route(method, u.path, q, body)
+                if (u.path != "/notifications" or result["messages"]
+                        or result["requests"] or time.time() >= deadline):
+                    break
+                time.sleep(1)
             self.reply(200, result)
         except Err as e:
             self.reply(e.code, {"error": e.msg})
@@ -118,6 +127,18 @@ class Handler(BaseHTTPRequestHandler):
                     "friends": [{"username": users[f]["username"], "last": last_msg(f)[0],
                                  "last_from": last_msg(f)[1]} for f in mu["friends"]],
                     "requests": [users[r["from"]]["username"] for r in db["requests"] if r["to"] == me]}
+
+        if method == "GET" and path == "/notifications":
+            since = int(q.get("since", ["-1"])[0])
+            known = set(x for x in q.get("known", [""])[0].lower().split(",") if x)
+            pending = [users[r["from"]]["username"] for r in db["requests"] if r["to"] == me]
+            out = []
+            if since >= 0:
+                out = [{"id": m["id"], "from": users[m["from"]]["username"], "text": m["text"]}
+                       for m in db["messages"] if m["id"] > since and m["to"] == me]
+            return {"messages": out,
+                    "requests": [n for n in pending if n.lower() not in known],
+                    "pending": pending, "max_id": db["next_id"] - 1}
 
         if method == "POST" and path == "/friends/add":
             t = str(body.get("username", "")).strip().lower()
