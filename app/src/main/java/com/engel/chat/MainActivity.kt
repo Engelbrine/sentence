@@ -5,10 +5,15 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -17,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
+import android.text.InputFilter
 import android.text.InputType
 import android.text.TextWatcher
 import android.text.TextUtils
@@ -39,16 +45,17 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-data class Friend(val name: String, val last: String, val lastFrom: String)
+data class Friend(val name: String, val last: String, val lastFrom: String, val avatarV: Int = 0)
 data class Msg(val id: Int, val from: String, val text: String, val ts: Long)
 data class Group(val id: Int, val name: String, val count: Int, val last: String, val lastFrom: String, val members: List<String> = listOf())
-data class Found(val name: String, val status: String)
+data class Found(val name: String, val status: String, val avatarV: Int = 0)
 data class Note(val kind: String, val text: String, val who: String = "", val groupId: Int = 0, val groupName: String = "", val id: Int = 0)
 data class MenuEntry(val label: String, val color: Int, val action: () -> Unit)
 
@@ -113,6 +120,22 @@ class MainActivity : Activity() {
     private var sysId = 0
     private var seenNote = 0
     private var seenSys = 0
+    private var myBio = ""
+    private var myStatus = ""
+    private var myAvatarV = 0
+    private var nameWait = 0L
+    private var shownAvatar = ""
+    private val avatarVers = HashMap<String, Int>()
+    private val avatarCache = HashMap<String, Bitmap>()
+    private val avatarLoading = HashSet<String>()
+    private val avatarFail = HashMap<String, Long>()
+    private lateinit var profileScroll: ScrollView
+    private lateinit var barSpacer: View
+    private lateinit var pAvatarHolder: FrameLayout
+    private lateinit var pBubble: TextView
+    private lateinit var pName: TextView
+    private lateinit var pFriends: TextView
+    private lateinit var pBio: TextView
     private lateinit var banner1: TextView
     private var menuOverlay: View? = null
 
@@ -174,14 +197,26 @@ class MainActivity : Activity() {
         }
     }
 
-    // Black circle with a white person (profile pictures can come later)
-    private fun avatar(name: String, sizeDp: Int): ImageView {
+    // Black circle with a white person (shown until someone adds a photo)
+    private fun defaultAvatar(sizeDp: Int): ImageView {
         val iv = ImageView(this)
         iv.setImageResource(R.drawable.ic_person)
         iv.scaleType = ImageView.ScaleType.FIT_CENTER
         val p = dp(sizeDp) / 5
         iv.setPadding(p, p, p, p)
         iv.background = circleBg(Color.BLACK)
+        iv.layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        return iv
+    }
+
+    // A person's profile photo (round) or the default picture
+    private fun avatar(name: String, sizeDp: Int): ImageView {
+        val v = avatarVers[name.lowercase()] ?: 0
+        val bmp = if (v > 0) avatarBitmap(name, v) else null
+        if (bmp == null) return defaultAvatar(sizeDp)
+        val iv = ImageView(this)
+        iv.setImageBitmap(bmp)
+        iv.scaleType = ImageView.ScaleType.FIT_CENTER
         iv.layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
         return iv
     }
@@ -454,12 +489,13 @@ class MainActivity : Activity() {
                     friends = (0 until arr.length()).map {
                         // New servers send objects; old ones send just the name
                         val item = arr.get(it)
-                        if (item is JSONObject) Friend(
-                            item.getString("username"),
-                            item.optString("last", ""),
-                            item.optString("last_from", "")
-                        )
-                        else Friend(item.toString(), "", "")
+                        if (item is JSONObject) {
+                            val av = item.optInt("avatar_v", 0)
+                            avatarVers[item.getString("username").lowercase()] = av
+                            Friend(item.getString("username"), item.optString("last", ""), item.optString("last_from", ""), av)
+                        } else {
+                            Friend(item.toString(), "", "")
+                        }
                     }
                     requests = j.getJSONArray("requests").strings()
                     val nArr = j.optJSONArray("notes")
@@ -469,6 +505,14 @@ class MainActivity : Activity() {
                     }
                     sysText = j.optString("system_text", "")
                     sysId = j.optInt("system_id", 0)
+                    val pr = j.optJSONObject("profile")
+                    if (pr != null) {
+                        myBio = pr.optString("bio", "")
+                        myStatus = pr.optString("status", "")
+                        myAvatarV = pr.optInt("avatar_v", 0)
+                        nameWait = pr.optLong("name_wait", 0)
+                        avatarVers[me.lowercase()] = myAvatarV
+                    }
                     refreshHomeUi()
                 }
             }
@@ -498,6 +542,9 @@ class MainActivity : Activity() {
                 } else if (code == 404 && who.startsWith("g:") && chatWith == who) {
                     toast("You're no longer in this group")
                     closeChat()
+                } else if (code == 403 && !who.startsWith("g:") && who != "sys" && chatWith == who) {
+                    toast("This chat is no longer available")
+                    closeChat()
                 } else if (code == 200 && chatWith == who) {
                     val arr = j.getJSONArray("messages")
                     var added = false
@@ -522,7 +569,7 @@ class MainActivity : Activity() {
     // ---------- chats screen ----------
 
     // One pill-shaped row (chats and groups); rows alternate light/dark gray
-    private fun buildRow(index: Int, title: String, last: String, lastFrom: String, trailing: String = ""): FrameLayout {
+    private fun buildRow(index: Int, title: String, last: String, lastFrom: String, trailing: String = "", isGroup: Boolean = false): FrameLayout {
         val dark = index % 2 == 1
 
         val name = TextView(this)
@@ -563,7 +610,7 @@ class MainActivity : Activity() {
         card.minimumHeight = dp(70)
         card.setPadding(dp(16), dp(10), dp(20), dp(10))
         card.background = roundBg(if (dark) cDark else cGray, 40)
-        card.addView(avatar(title, 44))
+        card.addView(if (isGroup) defaultAvatar(44) else avatar(title, 44))
         card.addView(col, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(12), 0, 0, 0) })
         if (trailing.isNotEmpty()) {
             val tr = TextView(this)
@@ -596,7 +643,7 @@ class MainActivity : Activity() {
         override fun getItemId(position: Int) = groups[position].id.toLong()
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
             val g = groups[position]
-            return buildRow(position, g.name, g.last, g.lastFrom, g.count.toString() + "P")
+            return buildRow(position, g.name, g.last, g.lastFrom, g.count.toString() + "P", true)
         }
     }
 
@@ -604,11 +651,16 @@ class MainActivity : Activity() {
         dismissMenu()
         dismissAdd()
         tab = t
-        titleView.text = when (t) { 0 -> "Chats"; 1 -> "Groups"; else -> "Notifications" }
+        titleView.text = when (t) { 0 -> "Chats"; 1 -> "Groups"; 2 -> "Notifications"; else -> "Profile" }
         titleView.textSize = if (t == 2) 24f else 32f
-        searchBtn.visibility = if (t == 2) View.GONE else View.VISIBLE
+        titleView.gravity = if (t == 3) Gravity.CENTER else (Gravity.START or Gravity.CENTER_VERTICAL)
+        barSpacer.visibility = if (t == 3) View.INVISIBLE else View.GONE
+        searchBtn.visibility = if (t >= 2) View.GONE else View.VISIBLE
         friendList.adapter = when (t) { 0 -> friendAdapter; 1 -> groupAdapter; else -> noteAdapter }
+        friendList.visibility = if (t == 3) View.GONE else View.VISIBLE
+        profileScroll.visibility = if (t == 3) View.VISIBLE else View.GONE
         if (t == 2) markSeen()
+        if (t == 3) renderProfile()
         for ((i, slot) in navSlots.withIndex()) {
             slot.getChildAt(1).visibility = if (i == t) View.VISIBLE else View.INVISIBLE
         }
@@ -795,6 +847,9 @@ class MainActivity : Activity() {
         searchBtn.scaleType = ImageView.ScaleType.CENTER
         searchBtn.background = null
         searchBtn.setOnClickListener { if (token.isEmpty()) showSignup() else openSearch() }
+        barSpacer = View(this)
+        barSpacer.visibility = View.GONE
+        bar.addView(barSpacer, LinearLayout.LayoutParams(dp(48), dp(48)))
         bar.addView(titleView, LinearLayout.LayoutParams(0, -2, 1f))
         bar.addView(searchBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
         bar.addView(more, LinearLayout.LayoutParams(dp(48), dp(48)))
@@ -838,6 +893,8 @@ class MainActivity : Activity() {
         bodyView.setBackgroundColor(Color.WHITE)
         bodyView.addView(friendList, FrameLayout.LayoutParams(-1, -1))
         bodyView.addView(emptyText, FrameLayout.LayoutParams(-1, -1))
+        buildProfile()
+        bodyView.addView(profileScroll, FrameLayout.LayoutParams(-1, -1))
         col.addView(bodyView, LinearLayout.LayoutParams(-1, 0, 1f))
 
         // Bottom navigation
@@ -864,12 +921,13 @@ class MainActivity : Activity() {
         val chatsSlot = navSlot(navIcon(R.drawable.ic_nav_chat), 30, true) { setTab(0) }
         val groupsSlot = navSlot(navIcon(R.drawable.ic_nav_people), 30, false) { setTab(1) }
         val bellSlot = navSlot(bellHolder, 30, false) { setTab(2) }
-        navSlots = listOf(chatsSlot, groupsSlot, bellSlot)
+        val profileSlot = navSlot(navIcon(R.drawable.ic_nav_person), 30, false) { setTab(3) }
+        navSlots = listOf(chatsSlot, groupsSlot, bellSlot, profileSlot)
         nav.addView(chatsSlot, LinearLayout.LayoutParams(0, dp(64), 1f))
         nav.addView(groupsSlot, LinearLayout.LayoutParams(0, dp(64), 1f))
         nav.addView(navSlot(add, 44, false) { onAddTapped() }, LinearLayout.LayoutParams(0, dp(64), 1f))
         nav.addView(bellSlot, LinearLayout.LayoutParams(0, dp(64), 1f))
-        nav.addView(navSlot(navIcon(R.drawable.ic_nav_person), 30, false) { toast("Profile is coming soon") }, LinearLayout.LayoutParams(0, dp(64), 1f))
+        nav.addView(profileSlot, LinearLayout.LayoutParams(0, dp(64), 1f))
         col.addView(nav)
 
         homeView.addView(col, FrameLayout.LayoutParams(-1, -1))
@@ -886,6 +944,7 @@ class MainActivity : Activity() {
         friendAdapter.notifyDataSetChanged()
         groupAdapter.notifyDataSetChanged()
         noteAdapter.notifyDataSetChanged()
+        if (tab == 3) renderProfile()
         emptyText.text = when {
             !loggedIn -> "Welcome!\nTap + to create an account"
             tab == 0 && friends.isEmpty() -> "No chats yet\nTap the magnifier to find people"
@@ -927,7 +986,7 @@ class MainActivity : Activity() {
     private fun showGroupMenu(pos: Int, row: View) {
         val g = groups[pos]
         showMenuCard(
-            row, buildRow(pos, g.name, g.last, g.lastFrom, g.count.toString() + "P"),
+            row, buildRow(pos, g.name, g.last, g.lastFrom, g.count.toString() + "P", true),
             listOf(
                 MenuEntry("Leave", Color.parseColor("#FF6B6B")) { confirmLeave(g) },
                 MenuEntry("Notifications", Color.WHITE) { soon("Notifications") },
@@ -1348,6 +1407,11 @@ class MainActivity : Activity() {
         groupNotes = listOf()
         sysText = ""
         sysId = 0
+        myBio = ""
+        myStatus = ""
+        myAvatarV = 0
+        nameWait = 0
+        avatarVers.clear()
         prefs.edit().remove("token").remove("me").apply()
         dismissMenu()
         dismissAdd()
@@ -1406,6 +1470,384 @@ class MainActivity : Activity() {
             }
             return row
         }
+    }
+
+    // ---------- profile ----------
+
+    private fun setChatAvatar(key: String, title: String) {
+        chatAvatarHolder.removeAllViews()
+        val v: View = when {
+            key == "sys" -> bellAvatar(40)
+            key.startsWith("g:") -> defaultAvatar(40)
+            else -> avatar(title, 40)
+        }
+        chatAvatarHolder.addView(v, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    // Crops a picture into a circle with see-through corners
+    private fun circleBitmap(src: Bitmap): Bitmap {
+        val size = minOf(src.width, src.height)
+        val sq = Bitmap.createBitmap(src, (src.width - size) / 2, (src.height - size) / 2, size, size)
+        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.shader = BitmapShader(sq, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        Canvas(out).drawCircle(size / 2f, size / 2f, size / 2f, paint)
+        return out
+    }
+
+    // Returns the photo if we already have it, otherwise starts downloading it
+    private fun avatarBitmap(name: String, v: Int): Bitmap? {
+        val key = name.lowercase() + ":" + v
+        val have = avatarCache[key]
+        if (have != null) return have
+        val failedAt = avatarFail[key] ?: 0L
+        if (avatarLoading.contains(key) || System.currentTimeMillis() - failedAt < 30000) return null
+        if (server.isEmpty() || token.isEmpty()) return null
+        avatarLoading.add(key)
+        val base = if (server.startsWith("http")) server else "http://$server"
+        val tok = token
+        Thread {
+            var result: Bitmap? = null
+            try {
+                val c = URL(base + "/avatar?user=" + Uri.encode(name) + "&v=" + v).openConnection() as HttpURLConnection
+                c.connectTimeout = 5000
+                c.readTimeout = 8000
+                c.setRequestProperty("Authorization", "Bearer $tok")
+                if (c.responseCode == 200) {
+                    val raw = BitmapFactory.decodeStream(c.inputStream)
+                    if (raw != null) result = circleBitmap(raw)
+                }
+                c.disconnect()
+            } catch (e: Exception) {
+            }
+            val done = result
+            ui.post {
+                avatarLoading.remove(key)
+                if (done != null) {
+                    avatarCache[key] = done
+                    avatarsChanged()
+                } else {
+                    avatarFail[key] = System.currentTimeMillis()
+                }
+            }
+        }.start()
+        return null
+    }
+
+    private fun avatarsChanged() {
+        friendAdapter.notifyDataSetChanged()
+        groupAdapter.notifyDataSetChanged()
+        noteAdapter.notifyDataSetChanged()
+        searchAdapter.notifyDataSetChanged()
+        chatAdapter.notifyDataSetChanged()
+        if (tab == 3) renderProfile()
+        val cw = chatWith
+        if (cw != null && !cw.startsWith("g:") && cw != "sys") setChatAvatar(cw, cw)
+    }
+
+    private fun penBadge(sizeDp: Int, onClick: () -> Unit): ImageView {
+        val b = ImageView(this)
+        b.setImageResource(R.drawable.ic_edit)
+        b.scaleType = ImageView.ScaleType.FIT_CENTER
+        val p = dp(sizeDp) / 5
+        b.setPadding(p, p, p, p)
+        b.background = circleBg(cAccent)
+        b.setOnClickListener { onClick() }
+        return b
+    }
+
+    private fun buildProfile() {
+        profileScroll = ScrollView(this)
+        profileScroll.visibility = View.GONE
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.gravity = Gravity.CENTER_HORIZONTAL
+        col.setPadding(dp(20), dp(8), dp(20), dp(24))
+
+        // photo, status bubble and the pen
+        val box = FrameLayout(this)
+        pAvatarHolder = FrameLayout(this)
+        box.addView(pAvatarHolder, FrameLayout.LayoutParams(dp(150), dp(150), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+        box.addView(penBadge(26) { pickImage() }, FrameLayout.LayoutParams(dp(26), dp(26), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = dp(55)
+            leftMargin = dp(102)
+        })
+        pBubble = TextView(this)
+        pBubble.textSize = 18f
+        pBubble.typeface = fBold
+        pBubble.setTextColor(Color.BLACK)
+        pBubble.maxLines = 1
+        pBubble.maxWidth = dp(200)
+        pBubble.ellipsize = TextUtils.TruncateAt.END
+        pBubble.setPadding(dp(18), dp(10), dp(18), dp(10))
+        val r = dp(22).toFloat()
+        val t = dp(3).toFloat()
+        pBubble.background = GradientDrawable().apply {
+            setColor(cAccent)
+            cornerRadii = floatArrayOf(r, r, r, r, t, t, r, r)
+        }
+        pBubble.setOnClickListener { showStatusEdit() }
+        box.addView(pBubble, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(12) })
+        col.addView(box, LinearLayout.LayoutParams(-1, dp(190)))
+
+        // @username with its pen
+        pName = TextView(this)
+        pName.textSize = 28f
+        pName.typeface = fBold
+        pName.setTextColor(Color.BLACK)
+        val namePen = penBadge(22) { showChangeName() }
+        namePen.translationY = -dp(12).toFloat()
+        val nameRow = LinearLayout(this)
+        nameRow.orientation = LinearLayout.HORIZONTAL
+        nameRow.gravity = Gravity.CENTER
+        nameRow.addView(pName)
+        nameRow.addView(namePen, LinearLayout.LayoutParams(dp(22), dp(22)))
+        col.addView(nameRow, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) })
+
+        // friends and stars
+        val stats = LinearLayout(this)
+        stats.orientation = LinearLayout.HORIZONTAL
+        stats.gravity = Gravity.CENTER
+        fun stat(label: String): TextView {
+            val num = TextView(this)
+            num.textSize = 22f
+            num.typeface = fBold
+            num.setTextColor(Color.BLACK)
+            num.gravity = Gravity.CENTER
+            val lab = TextView(this)
+            lab.text = label
+            lab.textSize = 20f
+            lab.typeface = fBold
+            lab.setTextColor(Color.BLACK)
+            lab.gravity = Gravity.CENTER
+            val c = LinearLayout(this)
+            c.orientation = LinearLayout.VERTICAL
+            c.gravity = Gravity.CENTER
+            c.addView(num)
+            c.addView(lab)
+            stats.addView(c, LinearLayout.LayoutParams(dp(114), -2))
+            return num
+        }
+        pFriends = stat("Friends")
+        stat("Stars").text = "0"
+        col.addView(stats, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(18) })
+
+        // description
+        pBio = TextView(this)
+        pBio.textSize = 17f
+        pBio.typeface = fReg
+        pBio.setTextColor(Color.WHITE)
+        pBio.minHeight = dp(190)
+        pBio.gravity = Gravity.TOP or Gravity.START
+        pBio.setPadding(dp(18), dp(16), dp(18), dp(16))
+        pBio.background = GradientDrawable().apply {
+            setColor(cDark)
+            cornerRadius = dp(28).toFloat()
+            setStroke(dp(4), cAccent)
+        }
+        pBio.setOnClickListener { showBioEdit() }
+        col.addView(pBio, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+
+        profileScroll.addView(col)
+    }
+
+    private fun renderProfile() {
+        pName.text = "@" + me
+        pFriends.text = friends.size.toString()
+        pBio.text = if (myBio.isEmpty()) "Description\u2026" else myBio
+        pBio.alpha = if (myBio.isEmpty()) 0.7f else 1f
+        pBubble.text = if (myStatus.isEmpty()) "Add status" else myStatus
+        pBubble.alpha = if (myStatus.isEmpty()) 0.6f else 1f
+        pBubble.post { pBubble.translationX = -(dp(46) + pBubble.width / 2f) }
+        val bmp = if (myAvatarV > 0) avatarBitmap(me, myAvatarV) else null
+        val key = me + ":" + myAvatarV + ":" + (bmp != null)
+        if (key != shownAvatar) {
+            shownAvatar = key
+            pAvatarHolder.removeAllViews()
+            val view: ImageView
+            if (bmp != null) {
+                view = ImageView(this)
+                view.setImageBitmap(bmp)
+                view.scaleType = ImageView.ScaleType.FIT_CENTER
+            } else {
+                view = defaultAvatar(150)
+            }
+            pAvatarHolder.addView(view, FrameLayout.LayoutParams(-1, -1))
+        }
+    }
+
+    private fun waitText(sec: Long): String {
+        val d = sec / 86400
+        val h = (sec % 86400) / 3600
+        return when {
+            d >= 1 -> d.toString() + (if (d == 1L) " day" else " days") +
+                (if (h > 0) " and " + h + (if (h == 1L) " hour" else " hours") else "")
+            h >= 1 -> h.toString() + (if (h == 1L) " hour" else " hours")
+            else -> "less than an hour"
+        }
+    }
+
+    private fun showChangeName() {
+        if (nameWait > 0) {
+            AlertDialog.Builder(this)
+                .setTitle("Change username")
+                .setMessage("You can change your username again in " + waitText(nameWait) + ".")
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+        val e = field("New username")
+        e.setText(me)
+        val note = TextView(this)
+        note.text = "You can only change your username once every 14 days."
+        note.textSize = 13f
+        note.setTextColor(cSub)
+        note.setPadding(0, dp(8), 0, 0)
+        val errorT = errorView()
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Change username")
+            .setView(form(e, note, errorT))
+            .setPositiveButton("Save", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                api("POST", "/me/username", JSONObject().put("username", e.text.toString().trim())) { code, j ->
+                    if (code == 200) {
+                        val v = avatarVers.remove(me.lowercase()) ?: 0
+                        me = j.optString("username", me)
+                        if (v > 0) avatarVers[me.lowercase()] = v
+                        prefs.edit().putString("me", me).apply()
+                        nameWait = 14L * 24 * 3600
+                        dlg.dismiss()
+                        renderProfile()
+                        poll()
+                    } else {
+                        errorT.text = j.optString("error", "Can't reach the server")
+                    }
+                }
+            }
+        }
+        dlg.show()
+    }
+
+    // Edit box for the status bubble and the description
+    private fun showFieldEdit(title: String, current: String, max: Int, multiline: Boolean, key: String, onDone: (String) -> Unit) {
+        val e = EditText(this)
+        e.setText(current)
+        e.filters = arrayOf<InputFilter>(InputFilter.LengthFilter(max))
+        if (multiline) {
+            e.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            e.minLines = 4
+            e.gravity = Gravity.TOP or Gravity.START
+        } else {
+            e.inputType = InputType.TYPE_CLASS_TEXT
+        }
+        val errorT = errorView()
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(form(e, errorT))
+            .setPositiveButton("Save", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val text = e.text.toString().trim()
+                api("POST", "/me/profile", JSONObject().put(key, text)) { code, j ->
+                    if (code == 200) {
+                        onDone(text)
+                        dlg.dismiss()
+                    } else {
+                        errorT.text = j.optString("error", "Can't reach the server")
+                    }
+                }
+            }
+        }
+        dlg.show()
+    }
+
+    private fun showStatusEdit() = showFieldEdit("Status", myStatus, 40, false, "status") {
+        myStatus = it
+        renderProfile()
+    }
+
+    private fun showBioEdit() = showFieldEdit("Description", myBio, 200, true, "bio") {
+        myBio = it
+        renderProfile()
+    }
+
+    // ----- choosing a profile photo (cropped to a circle automatically) -----
+
+    private fun pickImage() {
+        val i = Intent(Intent.ACTION_GET_CONTENT)
+        i.type = "image/*"
+        startActivityForResult(Intent.createChooser(i, "Choose a photo"), 77)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 77 && resultCode == RESULT_OK) {
+            val uri = data?.data
+            if (uri != null) uploadAvatar(uri)
+        }
+    }
+
+    // Reads the photo, crops the middle square and shrinks it to 256x256
+    private fun loadSquare(uri: Uri, size: Int): Bitmap {
+        val bounds = BitmapFactory.Options()
+        bounds.inJustDecodeBounds = true
+        contentResolver.openInputStream(uri)!!.use { BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= size * 2 && bounds.outHeight / (sample * 2) >= size * 2) sample *= 2
+        val opts = BitmapFactory.Options()
+        opts.inSampleSize = sample
+        var bmp = contentResolver.openInputStream(uri)!!.use { BitmapFactory.decodeStream(it, null, opts) }!!
+        var orient = 1
+        try {
+            contentResolver.openInputStream(uri)!!.use {
+                orient = android.media.ExifInterface(it).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)
+            }
+        } catch (e: Exception) {
+        }
+        val m = Matrix()
+        when (orient) {
+            6 -> m.postRotate(90f)
+            3 -> m.postRotate(180f)
+            8 -> m.postRotate(270f)
+        }
+        if (!m.isIdentity) bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        val side = minOf(bmp.width, bmp.height)
+        val sq = Bitmap.createBitmap(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side)
+        return Bitmap.createScaledBitmap(sq, size, size, true)
+    }
+
+    private fun uploadAvatar(uri: Uri) {
+        toast("Uploading\u2026")
+        Thread {
+            try {
+                val bmp = loadSquare(uri, 256)
+                val out = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                val b64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+                ui.post {
+                    api("POST", "/me/avatar", JSONObject().put("image", b64)) { code, j ->
+                        if (code == 200) {
+                            val v = j.optInt("v", myAvatarV + 1)
+                            avatarCache[me.lowercase() + ":" + v] = circleBitmap(bmp)
+                            avatarVers[me.lowercase()] = v
+                            myAvatarV = v
+                            avatarsChanged()
+                            toast("Photo updated")
+                        } else {
+                            toast(j.optString("error", "Couldn't upload the photo"))
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                ui.post { toast("Couldn't read that photo") }
+            }
+        }.start()
     }
 
     // ---------- search screen ----------
@@ -1535,7 +1977,9 @@ class MainActivity : Activity() {
                     val arr = j.getJSONArray("users")
                     found = (0 until arr.length()).map {
                         val o = arr.getJSONObject(it)
-                        Found(o.getString("username"), o.optString("status", "none"))
+                        val av = o.optInt("avatar_v", 0)
+                        avatarVers[o.getString("username").lowercase()] = av
+                        Found(o.getString("username"), o.optString("status", "none"), av)
                     }
                     searchAdapter.notifyDataSetChanged()
                     searchEmpty.text = if (found.isEmpty()) "No one found" else ""
@@ -1553,7 +1997,7 @@ class MainActivity : Activity() {
                 val msg = j.optString("message", "Done")
                 toast(msg)
                 val st = if (msg.contains("now friends")) "friend" else "sent"
-                found = found.map { if (it.name == f.name) Found(it.name, st) else it }
+                found = found.map { if (it.name == f.name) Found(it.name, st, it.avatarV) else it }
                 searchAdapter.notifyDataSetChanged()
                 poll()
             } else {
@@ -1690,7 +2134,7 @@ class MainActivity : Activity() {
         chatAdapter.notifyDataSetChanged()
         chatTitle.text = title
         chatAvatarHolder.removeAllViews()
-        chatAvatarHolder.addView(if (key == "sys") bellAvatar(40) else avatar(title, 40), FrameLayout.LayoutParams(-1, -1))
+        setChatAvatar(key, title)
         chatBottom.visibility = if (key == "sys") View.GONE else View.VISIBLE
         chatReadOnly.visibility = if (key == "sys") View.VISIBLE else View.GONE
         homeView.visibility = View.GONE
