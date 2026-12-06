@@ -40,3 +40,13 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
 }
+
+dependencies {
+    implementation(platform("com.google.firebase:firebase-bom:33.5.1"))
+    implementation("com.google.firebase:firebase-messaging")
+}
+
+// Push notifications switch on once google-services.json is in this folder
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
+}
