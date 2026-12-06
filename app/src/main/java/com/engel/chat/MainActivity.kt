@@ -3,12 +3,15 @@ package com.engel.chat
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -243,6 +246,45 @@ class MainActivity : Activity() {
         refreshHomeUi()
         refreshServer(force = true)
         ready = true
+        startNotifier()
+        handleIntent(intent)
+    }
+
+    // ---------- notifications ----------
+
+    // Starts the background listener (asks for permission on Android 13+)
+    private fun startNotifier() {
+        if (token.isEmpty()) return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+        try {
+            startForegroundService(Intent(this, NotifyService::class.java))
+        } catch (e: Exception) {
+        }
+    }
+
+    // Opens the right screen when you tap a notification
+    private fun handleIntent(i: Intent?) {
+        if (i == null || token.isEmpty()) return
+        val chat = i.getStringExtra("chat")
+        if (chat != null) {
+            i.removeExtra("chat")
+            openChat(chat)
+        }
+        if (i.getStringExtra("requests") != null) {
+            i.removeExtra("requests")
+            panel.visibility = View.VISIBLE
+            renderPanel()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (ready) handleIntent(intent)
     }
 
     // ---------- finding the server ----------
@@ -322,11 +364,13 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        AppState.foreground = true
         ui.removeCallbacks(ticker)
         ui.post(ticker)
     }
 
     override fun onPause() {
+        AppState.foreground = false
         ui.removeCallbacks(ticker)
         super.onPause()
     }
@@ -758,6 +802,7 @@ class MainActivity : Activity() {
         prefs.edit().putString("server", server).putString("token", token).putString("me", me).apply()
         refreshHomeUi()
         poll()
+        startNotifier()
     }
 
     // Makes sure we know where the server is before sending anything
@@ -917,7 +962,8 @@ class MainActivity : Activity() {
         me = ""
         friends = listOf()
         requests = listOf()
-        prefs.edit().remove("token").remove("me").apply()
+        prefs.edit().remove("token").remove("me").remove("notif_since").remove("notif_known").apply()
+        stopService(Intent(this, NotifyService::class.java))
         panel.visibility = View.GONE
         dismissMenu()
         closeChat()
