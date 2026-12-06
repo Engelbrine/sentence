@@ -16,6 +16,10 @@ def load():
 
 
 db = load()
+db.setdefault("groups", {})
+db.setdefault("gmessages", [])
+db.setdefault("next_group", 1)
+db.setdefault("next_gmsg", 1)
 
 
 def save():
@@ -199,6 +203,83 @@ class Handler(BaseHTTPRequestHandler):
                 {"id": m["id"], "from": users[m["from"]]["username"], "text": m["text"], "ts": m.get("ts", 0)}
                 for m in db["messages"]
                 if m["id"] > since and {m["from"], m["to"]} == {me, t}]}
+
+        # ---------- groups ----------
+        def my_group(raw):
+            try:
+                gid = str(int(raw))
+            except Exception:
+                raise Err(400, "Bad group")
+            g = db["groups"].get(gid)
+            if not g or me not in g["members"]:
+                raise Err(404, "No such group")
+            return gid, g
+
+        if method == "POST" and path == "/groups/create":
+            name = str(body.get("name", "")).strip()[:30]
+            if not name:
+                raise Err(400, "Give the group a name")
+            members = []
+            for m in body.get("members", []):
+                k = str(m).strip().lower()
+                if k not in mu["friends"]:
+                    raise Err(400, str(m) + " isn't your friend")
+                if k not in members:
+                    members.append(k)
+            if not members:
+                raise Err(400, "Pick at least one friend")
+            gid = db["next_group"]
+            db["next_group"] += 1
+            db["groups"][str(gid)] = {"id": gid, "name": name, "owner": me, "members": [me] + members}
+            save()
+            return {"id": gid}
+
+        if method == "GET" and path == "/groups":
+            out = []
+            for gid, g in db["groups"].items():
+                if me not in g["members"]:
+                    continue
+                last = None
+                for m in reversed(db["gmessages"]):
+                    if str(m["group"]) == gid:
+                        last = m
+                        break
+                out.append({"id": g["id"], "name": g["name"], "count": len(g["members"]),
+                            "last": last["text"] if last else "",
+                            "last_from": users[last["from"]]["username"] if last else "",
+                            "_k": last["id"] if last else 0})
+            out.sort(key=lambda x: (x["_k"], x["id"]), reverse=True)
+            for o in out:
+                del o["_k"]
+            return {"groups": out}
+
+        if method == "GET" and path == "/groups/messages":
+            gid, g = my_group(q.get("group", [""])[0])
+            since = int(q.get("since", ["0"])[0])
+            return {"messages": [
+                {"id": m["id"], "from": users[m["from"]]["username"], "text": m["text"], "ts": m.get("ts", 0)}
+                for m in db["gmessages"] if str(m["group"]) == gid and m["id"] > since]}
+
+        if method == "POST" and path == "/groups/send":
+            gid, g = my_group(body.get("group"))
+            text = str(body.get("text", "")).strip()[:1000]
+            if not text:
+                raise Err(400, "Empty message")
+            db["gmessages"].append({"id": db["next_gmsg"], "group": int(gid), "from": me,
+                                    "text": text, "ts": int(time.time())})
+            db["next_gmsg"] += 1
+            del db["gmessages"][:-10000]
+            save()
+            return {"ok": True}
+
+        if method == "POST" and path == "/groups/leave":
+            gid, g = my_group(body.get("group"))
+            g["members"].remove(me)
+            if not g["members"]:
+                del db["groups"][gid]
+                db["gmessages"] = [m for m in db["gmessages"] if str(m["group"]) != gid]
+            save()
+            return {"ok": True}
 
         raise Err(404, "Not found")
 
