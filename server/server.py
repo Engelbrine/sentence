@@ -223,6 +223,22 @@ class Handler(BaseHTTPRequestHandler):
                                  "last_from": last_msg(f)[1]} for f in mu["friends"]],
                     "requests": [users[r["from"]]["username"] for r in db["requests"] if r["to"] == me]}
 
+        if method == "GET" and path == "/users/search":
+            qs = q.get("q", [""])[0].strip().lower()
+            if len(qs) < 2:
+                return {"users": []}
+            sent = {r["to"] for r in db["requests"] if r["from"] == me}
+            got = {r["from"] for r in db["requests"] if r["to"] == me}
+            found = []
+            for k, u in users.items():
+                if k == me or qs not in k:
+                    continue
+                status = ("friend" if k in mu["friends"] else "sent" if k in sent
+                          else "incoming" if k in got else "none")
+                found.append((0 if k.startswith(qs) else 1, k, {"username": u["username"], "status": status}))
+            found.sort(key=lambda x: (x[0], x[1]))
+            return {"users": [f[2] for f in found[:20]]}
+
         if method == "GET" and path == "/notifications":
             since = int(q.get("since", ["-1"])[0])
             known = set(x for x in q.get("known", [""])[0].lower().split(",") if x)
