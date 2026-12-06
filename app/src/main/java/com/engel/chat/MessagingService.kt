@@ -38,7 +38,7 @@ class MessagingService : FirebaseMessagingService() {
         if (AppState.foreground) return
         val d = message.data
         val type = d["type"] ?: return
-        val title = d["title"] ?: "Wifi Chat"
+        val title = d["title"] ?: "Sentence"
         val body = d["body"] ?: ""
         when (type) {
             "chat" -> {
