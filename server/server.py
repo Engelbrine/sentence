@@ -21,6 +21,9 @@ db.setdefault("groups", {})
 db.setdefault("gmessages", [])
 db.setdefault("next_group", 1)
 db.setdefault("next_gmsg", 1)
+db.setdefault("system", [])
+db.setdefault("next_sys", 1)
+db.setdefault("next_note", 1)
 
 
 def save():
@@ -124,6 +127,29 @@ def push(keys, data):
         threading.Thread(target=send_all, args=(tokens, data), daemon=True).start()
 
 
+# Secret that lets you post System announcements (created on first start)
+KEY_FILE = os.path.join(HERE, "admin_key.txt")
+if os.path.exists(KEY_FILE):
+    with open(KEY_FILE) as f:
+        ADMIN_KEY = f.read().strip()
+else:
+    ADMIN_KEY = secrets.token_hex(16)
+    with open(KEY_FILE, "w") as f:
+        f.write(ADMIN_KEY)
+    os.chmod(KEY_FILE, 0o600)
+
+
+def add_note(key, note):
+    """Store a notification (like 'you were added to a group') for a user."""
+    note = dict(note)
+    note["id"] = db["next_note"]
+    note["ts"] = int(time.time())
+    db["next_note"] += 1
+    lst = db["users"][key].setdefault("notes", [])
+    lst.append(note)
+    del lst[:-30]
+
+
 class Err(Exception):
     def __init__(self, code, msg):
         self.code, self.msg = code, msg
@@ -209,6 +235,22 @@ class Handler(BaseHTTPRequestHandler):
                 raise Err(401, "Wrong username or password")
             return {"token": u["token"], "username": u["username"]}
 
+        if method == "POST" and path == "/admin/system":
+            if self.headers.get("Cf-Connecting-Ip") or self.headers.get("X-Forwarded-For"):
+                raise Err(403, "Admin only works from the server phone")
+            if not hmac.compare_digest(str(body.get("key", "")), ADMIN_KEY):
+                raise Err(403, "Wrong admin key")
+            text = str(body.get("text", "")).strip()[:1000]
+            if not text:
+                raise Err(400, "Empty message")
+            sid = db["next_sys"]
+            db["next_sys"] += 1
+            db["system"].append({"id": sid, "text": text, "ts": int(time.time())})
+            del db["system"][:-200]
+            save()
+            push(list(users.keys()), {"type": "system", "title": "System", "body": text})
+            return {"ok": True, "id": sid}
+
         me = self.current_user()
         mu = users[me]
 
@@ -218,10 +260,24 @@ class Handler(BaseHTTPRequestHandler):
                     if {m["from"], m["to"]} == {me, f}:
                         return m["text"], users[m["from"]]["username"]
                 return "", ""
+            sysm = db["system"]
             return {"me": mu["username"],
+                    "system_id": sysm[-1]["id"] if sysm else 0,
+                    "system_text": sysm[-1]["text"] if sysm else "",
+                    "notes": mu.get("notes", []),
                     "friends": [{"username": users[f]["username"], "last": last_msg(f)[0],
                                  "last_from": last_msg(f)[1]} for f in mu["friends"]],
                     "requests": [users[r["from"]]["username"] for r in db["requests"] if r["to"] == me]}
+
+        if method == "GET" and path == "/system":
+            since = int(q.get("since", ["0"])[0])
+            return {"messages": [{"id": m["id"], "from": "System", "text": m["text"], "ts": m["ts"]}
+                                 for m in db["system"] if m["id"] > since]}
+
+        if method == "POST" and path == "/notes/clear":
+            mu["notes"] = []
+            save()
+            return {"ok": True}
 
         if method == "GET" and path == "/users/search":
             qs = q.get("q", [""])[0].strip().lower()
@@ -359,6 +415,8 @@ class Handler(BaseHTTPRequestHandler):
             gid = db["next_group"]
             db["next_group"] += 1
             db["groups"][str(gid)] = {"id": gid, "name": name, "owner": me, "members": [me] + members}
+            for k in members:
+                add_note(k, {"type": "group_added", "group_id": gid, "group_name": name, "by": mu["username"]})
             save()
             push(members, {"type": "group_added", "title": name,
                            "body": mu["username"] + " added you to the group",
@@ -419,6 +477,8 @@ class Handler(BaseHTTPRequestHandler):
             if not added:
                 raise Err(400, "Nobody new to invite")
             g["members"].extend(added)
+            for k in added:
+                add_note(k, {"type": "group_added", "group_id": int(gid), "group_name": g["name"], "by": mu["username"]})
             save()
             push(added, {"type": "group_added", "title": g["name"],
                          "body": mu["username"] + " added you to the group",
