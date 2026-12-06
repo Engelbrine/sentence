@@ -43,7 +43,7 @@ import java.util.Locale
 
 data class Friend(val name: String, val last: String, val lastFrom: String)
 data class Msg(val id: Int, val from: String, val text: String, val ts: Long)
-data class Group(val id: Int, val name: String, val count: Int, val last: String, val lastFrom: String)
+data class Group(val id: Int, val name: String, val count: Int, val last: String, val lastFrom: String, val members: List<String> = listOf())
 data class MenuEntry(val label: String, val color: Int, val action: () -> Unit)
 
 // Small arrow used by the long-press menu
@@ -268,7 +268,7 @@ class MainActivity : Activity() {
 
     // ---------- notifications ----------
 
-    // Starts the background listener (asks for permission on Android 13+)
+    // Asks for notification permission (Android 13+) and registers this phone for push notifications
     private fun startNotifier() {
         if (token.isEmpty()) return
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -276,8 +276,19 @@ class MainActivity : Activity() {
         ) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
         }
+        registerPush()
+    }
+
+    private fun registerPush() {
         try {
-            startForegroundService(Intent(this, NotifyService::class.java))
+            if (com.google.firebase.FirebaseApp.getApps(this).isEmpty()) return
+            com.google.firebase.messaging.FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
+                val ft = if (task.isSuccessful) task.result else null
+                if (ft != null) {
+                    prefs.edit().putString("fcm_token", ft).apply()
+                    api("POST", "/fcm/register", JSONObject().put("token", ft)) { _, _ -> }
+                }
+            }
         } catch (e: Exception) {
         }
     }
@@ -289,6 +300,13 @@ class MainActivity : Activity() {
         if (chat != null) {
             i.removeExtra("chat")
             openChat(chat)
+        }
+        val gid = i.getStringExtra("group_id")
+        if (gid != null) {
+            val gname = i.getStringExtra("group_name") ?: "Group"
+            i.removeExtra("group_id")
+            i.removeExtra("group_name")
+            openChatKey("g:" + gid, gname)
         }
         if (i.getStringExtra("requests") != null) {
             i.removeExtra("requests")
@@ -423,7 +441,8 @@ class MainActivity : Activity() {
                         groups = (0 until arr.length()).map {
                             val o = arr.getJSONObject(it)
                             Group(o.getInt("id"), o.getString("name"), o.getInt("count"),
-                                o.optString("last", ""), o.optString("last_from", ""))
+                                o.optString("last", ""), o.optString("last_from", ""),
+                                o.optJSONArray("members")?.strings() ?: listOf())
                         }
                         refreshHomeUi()
                     }
@@ -551,9 +570,7 @@ class MainActivity : Activity() {
     }
 
     private fun onAddTapped() {
-        if (token.isEmpty()) showSignup()
-        else if (tab == 0) showAddFriend()
-        else showAddMenu()
+        if (token.isEmpty()) showSignup() else showAddMenu()
     }
 
     private fun navIcon(res: Int): ImageView {
@@ -790,7 +807,7 @@ class MainActivity : Activity() {
             listOf(
                 MenuEntry("Leave", Color.parseColor("#FF6B6B")) { confirmLeave(g) },
                 MenuEntry("Notifications", Color.WHITE) { soon("Notifications") },
-                MenuEntry("Invite", Color.WHITE) { soon("Invite") }
+                MenuEntry("Invite", Color.WHITE) { showInvite(g) }
             ),
             null, true, 0.42f
         )
@@ -920,6 +937,7 @@ class MainActivity : Activity() {
         head.setPadding(0, dp(6), 0, dp(8))
         card.addView(head)
         val items = listOf(
+            MenuEntry("Add a friend", Color.WHITE) { showAddFriend() },
             MenuEntry("Create a group", Color.WHITE) { showCreateGroup() },
             MenuEntry("Create a story", Color.WHITE) { soon("Stories") },
             MenuEntry("Camera", Color.WHITE) { soon("Camera") },
@@ -952,58 +970,88 @@ class MainActivity : Activity() {
         addOverlay = overlay
     }
 
-    private fun showCreateGroup() {
-        if (friends.isEmpty()) {
-            toast("Add some friends first")
-            return
-        }
+    // Dialog with an optional name box and a list of friends to tick
+    private fun friendPicker(
+        title: String, button: String, names: List<String>, askName: Boolean, minPick: Int,
+        onSubmit: (String, List<String>, TextView, AlertDialog) -> Unit
+    ) {
         val nameE = field("Group name")
         val hint = TextView(this)
-        hint.text = "Add friends"
+        hint.text = if (minPick > 1) "Pick at least $minPick friends" else "Pick friends"
         hint.setPadding(0, dp(12), 0, dp(4))
         val boxes = ArrayList<CheckBox>()
         val listBox = LinearLayout(this)
         listBox.orientation = LinearLayout.VERTICAL
-        for (f in friends) {
+        for (n in names) {
             val cb = CheckBox(this)
-            cb.text = f.name
+            cb.text = n
             boxes.add(cb)
             listBox.addView(cb)
         }
         val scroll = ScrollView(this)
         scroll.addView(listBox)
         val errorT = errorView()
-        val box = form(nameE, hint)
-        box.addView(scroll, LinearLayout.LayoutParams(-1, dp(48) * minOf(friends.size, 5)))
+        val box = if (askName) form(nameE, hint) else form(hint)
+        box.addView(scroll, LinearLayout.LayoutParams(-1, dp(48) * minOf(names.size, 5)))
         box.addView(errorT)
         val dlg = AlertDialog.Builder(this)
-            .setTitle("Create a group")
+            .setTitle(title)
             .setView(box)
-            .setPositiveButton("Create", null)
+            .setPositiveButton(button, null)
             .setNegativeButton("Cancel", null)
             .create()
         dlg.setOnShowListener {
             dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val picked = boxes.filter { it.isChecked }.map { it.text.toString() }
-                if (picked.isEmpty()) {
-                    errorT.text = "Pick at least one friend"
+                if (picked.size < minPick) {
+                    errorT.text = if (minPick > 1) "Pick at least $minPick friends" else "Pick at least one friend"
                 } else {
-                    val body = JSONObject()
-                        .put("name", nameE.text.toString().trim())
-                        .put("members", JSONArray(picked))
-                    api("POST", "/groups/create", body) { code, j ->
-                        if (code == 200) {
-                            toast("Group created")
-                            dlg.dismiss()
-                            poll()
-                        } else {
-                            errorT.text = j.optString("error", "Can't reach the server")
-                        }
-                    }
+                    onSubmit(nameE.text.toString().trim(), picked, errorT, dlg)
                 }
             }
         }
         dlg.show()
+    }
+
+    private fun showCreateGroup() {
+        if (friends.size < 2) {
+            toast("You need at least 2 friends to make a group")
+            return
+        }
+        friendPicker("Create a group", "Create", friends.map { it.name }, true, 2) { name, picked, errorT, dlg ->
+            val body = JSONObject().put("name", name).put("members", JSONArray(picked))
+            api("POST", "/groups/create", body) { code, j ->
+                if (code == 200) {
+                    toast("Group created")
+                    dlg.dismiss()
+                    poll()
+                } else {
+                    errorT.text = j.optString("error", "Can't reach the server")
+                }
+            }
+        }
+    }
+
+    // Invite your friends to a group you picked
+    private fun showInvite(g: Group) {
+        val inGroup = g.members.map { it.lowercase() }.toSet()
+        val candidates = friends.map { it.name }.filter { it.lowercase() !in inGroup }
+        if (candidates.isEmpty()) {
+            toast("All your friends are already in " + g.name)
+            return
+        }
+        friendPicker("Invite to " + g.name, "Invite", candidates, false, 1) { _, picked, errorT, dlg ->
+            val body = JSONObject().put("group", g.id).put("members", JSONArray(picked))
+            api("POST", "/groups/invite", body) { code, j ->
+                if (code == 200) {
+                    toast("Invited " + j.optInt("added") + " people")
+                    dlg.dismiss()
+                    poll()
+                } else {
+                    errorT.text = j.optString("error", "Can't reach the server")
+                }
+            }
+        }
     }
 
     // ---------- dialogs ----------
@@ -1192,13 +1240,16 @@ class MainActivity : Activity() {
     }
 
     private fun logout() {
+        val ft = prefs.getString("fcm_token", "") ?: ""
+        if (token.isNotEmpty() && ft.isNotEmpty()) {
+            api("POST", "/fcm/unregister", JSONObject().put("token", ft)) { _, _ -> }
+        }
         token = ""
         me = ""
         friends = listOf()
         groups = listOf()
         requests = listOf()
-        prefs.edit().remove("token").remove("me").remove("notif_since").remove("notif_known").apply()
-        stopService(Intent(this, NotifyService::class.java))
+        prefs.edit().remove("token").remove("me").apply()
         panel.visibility = View.GONE
         dismissMenu()
         dismissAdd()
