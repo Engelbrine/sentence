@@ -11,16 +11,20 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.text.TextUtils
 import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.BaseAdapter
 import android.widget.CheckBox
@@ -44,6 +48,7 @@ import java.util.Locale
 data class Friend(val name: String, val last: String, val lastFrom: String)
 data class Msg(val id: Int, val from: String, val text: String, val ts: Long)
 data class Group(val id: Int, val name: String, val count: Int, val last: String, val lastFrom: String, val members: List<String> = listOf())
+data class Found(val name: String, val status: String)
 data class MenuEntry(val label: String, val color: Int, val action: () -> Unit)
 
 // Small arrow used by the long-press menu
@@ -100,6 +105,14 @@ class MainActivity : Activity() {
     private lateinit var panel: LinearLayout
     private lateinit var banner1: TextView
     private var menuOverlay: View? = null
+
+    // Search screen
+    private lateinit var searchView: LinearLayout
+    private lateinit var searchInput: EditText
+    private lateinit var searchEmpty: TextView
+    private lateinit var searchAdapter: SearchAdapter
+    private var found = listOf<Found>()
+    private val searchRunnable = Runnable { runSearch() }
 
     // Chat screen
     private lateinit var chatView: LinearLayout
@@ -256,9 +269,12 @@ class MainActivity : Activity() {
         setContentView(root)
         buildHome()
         buildChat()
+        buildSearch()
         root.addView(homeView, FrameLayout.LayoutParams(-1, -1))
         root.addView(chatView, FrameLayout.LayoutParams(-1, -1))
+        root.addView(searchView, FrameLayout.LayoutParams(-1, -1))
         chatView.visibility = View.GONE
+        searchView.visibility = View.GONE
         refreshHomeUi()
         refreshServer(force = true)
         ready = true
@@ -618,7 +634,13 @@ class MainActivity : Activity() {
         bar.gravity = Gravity.CENTER_VERTICAL
         bar.setBackgroundColor(cGray)
         bar.setPadding(dp(16), dp(6), dp(4), dp(6))
+        val searchBtn = ImageButton(this)
+        searchBtn.setImageResource(R.drawable.ic_search)
+        searchBtn.scaleType = ImageView.ScaleType.CENTER
+        searchBtn.background = null
+        searchBtn.setOnClickListener { if (token.isEmpty()) showSignup() else openSearch() }
         bar.addView(titleView, LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(searchBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
         bar.addView(more, LinearLayout.LayoutParams(dp(48), dp(48)))
         col.addView(bar)
 
@@ -709,7 +731,7 @@ class MainActivity : Activity() {
         groupAdapter.notifyDataSetChanged()
         emptyText.text = when {
             !loggedIn -> "Welcome!\nTap + to create an account"
-            tab == 0 && friends.isEmpty() -> "No chats yet\nTap + to add someone"
+            tab == 0 && friends.isEmpty() -> "No chats yet\nTap the magnifier to find people"
             tab == 1 && groups.isEmpty() -> "No groups yet\nTap + to create one"
             else -> ""
         }
@@ -928,25 +950,18 @@ class MainActivity : Activity() {
         card.minimumWidth = dp(200)
         card.setPadding(dp(18), dp(10), dp(18), dp(10))
         card.background = roundBg(cAccent, 26)
-        val head = TextView(this)
-        head.text = "Add"
-        head.textSize = 22f
-        head.typeface = fBold
-        head.setTextColor(Color.WHITE)
-        head.gravity = Gravity.CENTER
-        head.setPadding(0, dp(6), 0, dp(8))
-        card.addView(head)
         val items = listOf(
-            MenuEntry("Add a friend", Color.WHITE) { showAddFriend() },
             MenuEntry("Create a group", Color.WHITE) { showCreateGroup() },
             MenuEntry("Create a story", Color.WHITE) { soon("Stories") },
             MenuEntry("Camera", Color.WHITE) { soon("Camera") },
             MenuEntry("Invite", Color.WHITE) { soon("Invite") }
         )
         for ((i, e) in items.withIndex()) {
-            val line = View(this)
-            line.setBackgroundColor(Color.WHITE)
-            card.addView(line, LinearLayout.LayoutParams(-1, dp(3)))
+            if (i > 0) {
+                val line = View(this)
+                line.setBackgroundColor(Color.WHITE)
+                card.addView(line, LinearLayout.LayoutParams(-1, dp(3)))
+            }
             val t = TextView(this)
             t.text = e.label
             t.textSize = 17f
@@ -1181,32 +1196,6 @@ class MainActivity : Activity() {
         dlg.show()
     }
 
-    private fun showAddFriend() {
-        val userE = field("Their username")
-        val errorT = errorView()
-        val dlg = AlertDialog.Builder(this)
-            .setTitle("Add someone")
-            .setView(form(userE, errorT))
-            .setPositiveButton("Add", null)
-            .setNegativeButton("Cancel", null)
-            .create()
-        dlg.setOnShowListener {
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val body = JSONObject().put("username", userE.text.toString().trim())
-                api("POST", "/friends/add", body) { code, j ->
-                    if (code == 200) {
-                        toast(j.optString("message", "Done"))
-                        dlg.dismiss()
-                        poll()
-                    } else {
-                        errorT.text = j.optString("error", "Can't reach the server")
-                    }
-                }
-            }
-        }
-        dlg.show()
-    }
-
     // The three-dot menu
     private fun showMenu() {
         val items = ArrayList<String>()
@@ -1253,6 +1242,7 @@ class MainActivity : Activity() {
         panel.visibility = View.GONE
         dismissMenu()
         dismissAdd()
+        if (searchView.visibility == View.VISIBLE) closeSearch()
         closeChat()
         refreshHomeUi()
     }
@@ -1304,6 +1294,192 @@ class MainActivity : Activity() {
             }
             return row
         }
+    }
+
+    // ---------- search screen ----------
+
+    private inner class SearchAdapter : BaseAdapter() {
+        override fun getCount() = found.size
+        override fun getItem(position: Int): Any = found[position]
+        override fun getItemId(position: Int) = position.toLong()
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val f = found[position]
+            val name = TextView(this@MainActivity)
+            name.text = f.name
+            name.textSize = 19f
+            name.typeface = fBold
+            name.setTextColor(Color.BLACK)
+            name.maxLines = 1
+            name.ellipsize = TextUtils.TruncateAt.END
+
+            val card = LinearLayout(this@MainActivity)
+            card.orientation = LinearLayout.HORIZONTAL
+            card.gravity = Gravity.CENTER_VERTICAL
+            card.minimumHeight = dp(60)
+            card.setPadding(dp(14), dp(8), dp(14), dp(8))
+            card.background = roundBg(cGray, 40)
+            card.addView(avatar(f.name, 36))
+            card.addView(name, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(12), 0, dp(8), 0) })
+            if (f.status == "friend" || f.status == "sent") {
+                val st = TextView(this@MainActivity)
+                st.text = if (f.status == "friend") "Friends" else "Sent"
+                st.textSize = 14f
+                st.typeface = fSemi
+                st.setTextColor(cDark)
+                card.addView(st)
+            } else {
+                val plus = ImageView(this@MainActivity)
+                plus.setImageResource(R.drawable.ic_plus)
+                plus.scaleType = ImageView.ScaleType.CENTER
+                plus.background = circleBg(cAccent)
+                plus.setOnClickListener { addPerson(f) }
+                card.addView(plus, LinearLayout.LayoutParams(dp(38), dp(38)))
+            }
+            val outer = FrameLayout(this@MainActivity)
+            outer.setPadding(dp(20), dp(5), dp(20), dp(5))
+            outer.addView(card, FrameLayout.LayoutParams(-1, -2))
+            return outer
+        }
+    }
+
+    private fun buildSearch() {
+        searchView = LinearLayout(this)
+        searchView.orientation = LinearLayout.VERTICAL
+        searchView.setBackgroundColor(Color.WHITE)
+
+        val back = ImageButton(this)
+        back.setImageResource(R.drawable.ic_chevron)
+        back.scaleType = ImageView.ScaleType.CENTER
+        back.background = null
+        back.setOnClickListener { closeSearch() }
+
+        searchInput = EditText(this)
+        searchInput.hint = "Search people"
+        searchInput.textSize = 19f
+        searchInput.typeface = fBold
+        searchInput.setTextColor(Color.BLACK)
+        searchInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        searchInput.imeOptions = EditorInfo.IME_ACTION_SEARCH
+        searchInput.setPadding(dp(20), dp(10), dp(20), dp(10))
+        searchInput.background = roundBg(Color.WHITE, 30)
+        searchInput.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) {
+                ui.removeCallbacks(searchRunnable)
+                ui.postDelayed(searchRunnable, 300)
+            }
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        })
+        searchInput.setOnEditorActionListener { _, _, _ ->
+            runSearch()
+            true
+        }
+
+        val go = ImageButton(this)
+        go.setImageResource(R.drawable.ic_search_black)
+        go.scaleType = ImageView.ScaleType.CENTER
+        go.background = null
+        go.setOnClickListener { runSearch() }
+
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.gravity = Gravity.CENTER_VERTICAL
+        bar.setBackgroundColor(cGray)
+        bar.setPadding(dp(6), dp(10), dp(8), dp(10))
+        bar.addView(back, LinearLayout.LayoutParams(dp(44), dp(44)))
+        bar.addView(searchInput, LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(go, LinearLayout.LayoutParams(dp(44), dp(44)))
+        searchView.addView(bar)
+
+        searchAdapter = SearchAdapter()
+        val list = ListView(this)
+        list.adapter = searchAdapter
+        list.divider = null
+        list.setSelector(android.R.color.transparent)
+        list.clipToPadding = false
+        list.setPadding(0, dp(16), 0, dp(16))
+        searchEmpty = TextView(this)
+        searchEmpty.gravity = Gravity.CENTER
+        searchEmpty.textSize = 16f
+        searchEmpty.typeface = fSemi
+        searchEmpty.setTextColor(cSub)
+        val body = FrameLayout(this)
+        body.addView(list, FrameLayout.LayoutParams(-1, -1))
+        body.addView(searchEmpty, FrameLayout.LayoutParams(-1, -1))
+        searchView.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
+    }
+
+    private fun runSearch() {
+        val q = searchInput.text.toString().trim()
+        if (q.length < 2) {
+            found = listOf()
+            searchAdapter.notifyDataSetChanged()
+            searchEmpty.text = "Type at least 2 letters"
+            return
+        }
+        api("GET", "/users/search?q=" + Uri.encode(q)) { code, j ->
+            if (searchInput.text.toString().trim() == q) {
+                if (code == 200) {
+                    val arr = j.getJSONArray("users")
+                    found = (0 until arr.length()).map {
+                        val o = arr.getJSONObject(it)
+                        Found(o.getString("username"), o.optString("status", "none"))
+                    }
+                    searchAdapter.notifyDataSetChanged()
+                    searchEmpty.text = if (found.isEmpty()) "No one found" else ""
+                } else {
+                    searchEmpty.text = "Can't reach the server"
+                }
+            }
+        }
+    }
+
+    // The + next to a person: sends a friend request (or accepts theirs)
+    private fun addPerson(f: Found) {
+        api("POST", "/friends/add", JSONObject().put("username", f.name)) { code, j ->
+            if (code == 200) {
+                val msg = j.optString("message", "Done")
+                toast(msg)
+                val st = if (msg.contains("now friends")) "friend" else "sent"
+                found = found.map { if (it.name == f.name) Found(it.name, st) else it }
+                searchAdapter.notifyDataSetChanged()
+                poll()
+            } else {
+                toast(j.optString("error", "Can't reach the server"))
+            }
+        }
+    }
+
+    private fun hideKeyboard() {
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+            .hideSoftInputFromWindow(searchView.windowToken, 0)
+    }
+
+    private fun openSearch() {
+        dismissMenu()
+        dismissAdd()
+        panel.visibility = View.GONE
+        homeView.visibility = View.GONE
+        searchView.visibility = View.VISIBLE
+        setBars(cGray, Color.WHITE)
+        searchInput.setText("")
+        found = listOf()
+        searchAdapter.notifyDataSetChanged()
+        searchEmpty.text = "Type at least 2 letters"
+        searchInput.requestFocus()
+        ui.postDelayed({
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                .showSoftInput(searchInput, InputMethodManager.SHOW_IMPLICIT)
+        }, 150)
+    }
+
+    private fun closeSearch() {
+        ui.removeCallbacks(searchRunnable)
+        hideKeyboard()
+        searchView.visibility = View.GONE
+        homeView.visibility = View.VISIBLE
+        setBars(cGray, cGray)
+        poll()
     }
 
     private fun buildChat() {
@@ -1385,6 +1561,7 @@ class MainActivity : Activity() {
     private fun openChatKey(key: String, title: String) {
         dismissMenu()
         dismissAdd()
+        searchView.visibility = View.GONE
         chatWith = key
         lastId = 0
         msgs.clear()
@@ -1415,6 +1592,7 @@ class MainActivity : Activity() {
             menuOverlay != null -> dismissMenu()
             addOverlay != null -> dismissAdd()
             panel.visibility == View.VISIBLE -> panel.visibility = View.GONE
+            searchView.visibility == View.VISIBLE -> closeSearch()
             chatWith != null -> closeChat()
             else -> super.onBackPressed()
         }
