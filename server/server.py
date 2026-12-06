@@ -1,5 +1,6 @@
 # Chat server. Run in Termux:  python server.py
-import json, os, hashlib, hmac, secrets, threading, re, time
+import json, os, hashlib, hmac, secrets, threading, re, time, base64, subprocess, tempfile
+import urllib.error, urllib.parse, urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -31,6 +32,96 @@ def save():
 
 def hash_pw(pw, salt_hex):
     return hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt_hex), 100000).hex()
+
+
+# ---------- push notifications (Firebase Cloud Messaging) ----------
+HERE = os.path.dirname(os.path.abspath(__file__))
+SA_FILE = os.environ.get("SA_FILE", os.path.join(HERE, "service-account.json"))
+FCM_SEND_URL = os.environ.get("FCM_SEND_URL", "https://fcm.googleapis.com/v1/projects/{project}/messages:send")
+try:
+    with open(SA_FILE) as f:
+        SA = json.load(f)
+except Exception:
+    SA = None
+_tok = {"value": None, "exp": 0}
+_tok_lock = threading.Lock()
+
+
+def b64url(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def sign_rs256(data):
+    # Uses the openssl command (Termux: pkg install openssl-tool)
+    with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as kf:
+        kf.write(SA["private_key"])
+        path = kf.name
+    try:
+        os.chmod(path, 0o600)
+        return subprocess.run(["openssl", "dgst", "-sha256", "-sign", path],
+                              input=data, capture_output=True, check=True).stdout
+    finally:
+        os.remove(path)
+
+
+def access_token():
+    with _tok_lock:
+        if _tok["value"] and time.time() < _tok["exp"] - 60:
+            return _tok["value"]
+        now = int(time.time())
+        token_uri = SA.get("token_uri", "https://oauth2.googleapis.com/token")
+        head = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
+        claim = b64url(json.dumps({"iss": SA["client_email"],
+                                   "scope": "https://www.googleapis.com/auth/firebase.messaging",
+                                   "aud": token_uri, "iat": now, "exp": now + 3600}).encode())
+        signing_input = head + "." + claim
+        assertion = signing_input + "." + b64url(sign_rs256(signing_input.encode()))
+        data = urllib.parse.urlencode({"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                                       "assertion": assertion}).encode()
+        resp = json.load(urllib.request.urlopen(urllib.request.Request(token_uri, data=data), timeout=15))
+        _tok["value"] = resp["access_token"]
+        _tok["exp"] = time.time() + int(resp.get("expires_in", 3600))
+        return _tok["value"]
+
+
+def send_all(tokens, data):
+    try:
+        at = access_token()
+    except Exception as e:
+        print("push: could not get an access token:", e)
+        return
+    url = FCM_SEND_URL.format(project=SA["project_id"])
+    dead = []
+    for t in tokens:
+        body = json.dumps({"message": {"token": t, "data": data, "android": {"priority": "high"}}}).encode()
+        req = urllib.request.Request(url, data=body, headers={
+            "Authorization": "Bearer " + at, "Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(req, timeout=15)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:          # token no longer valid (app uninstalled)
+                dead.append(t)
+            else:
+                print("push failed:", e.code, e.read()[:200])
+        except Exception as e:
+            print("push failed:", e)
+    if dead:
+        with lock:
+            for u in db["users"].values():
+                u["fcm"] = [x for x in u.get("fcm", []) if x not in dead]
+            save()
+
+
+def push(keys, data):
+    """Send a notification to every device of the given users (runs in the background)."""
+    if not SA:
+        return
+    tokens = []
+    for k in keys:
+        tokens += db["users"][k].get("fcm", [])
+    if tokens:
+        data = {k: str(v)[:600] for k, v in data.items()}
+        threading.Thread(target=send_all, args=(tokens, data), daemon=True).start()
 
 
 class Err(Exception):
@@ -164,6 +255,8 @@ class Handler(BaseHTTPRequestHandler):
                 return {"message": "You're now friends"}
             reqs.append({"from": me, "to": t})
             save()
+            push([t], {"type": "request", "title": "Friend request",
+                       "body": mu["username"] + " wants to add you", "from": mu["username"]})
             return {"message": "Request sent"}
 
         if method == "POST" and path == "/requests/respond":
@@ -192,6 +285,7 @@ class Handler(BaseHTTPRequestHandler):
             db["next_id"] += 1
             del db["messages"][:-5000]
             save()
+            push([t], {"type": "chat", "title": mu["username"], "body": text, "from": mu["username"]})
             return {"ok": True}
 
         if method == "GET" and path == "/messages":
@@ -203,6 +297,24 @@ class Handler(BaseHTTPRequestHandler):
                 {"id": m["id"], "from": users[m["from"]]["username"], "text": m["text"], "ts": m.get("ts", 0)}
                 for m in db["messages"]
                 if m["id"] > since and {m["from"], m["to"]} == {me, t}]}
+
+        if method == "POST" and path == "/fcm/register":
+            tok = str(body.get("token", "")).strip()
+            if not tok or len(tok) > 4096:
+                raise Err(400, "Bad token")
+            for u in users.values():
+                if tok in u.get("fcm", []):
+                    u["fcm"].remove(tok)
+            mu.setdefault("fcm", []).append(tok)
+            mu["fcm"] = mu["fcm"][-5:]
+            save()
+            return {"ok": True}
+
+        if method == "POST" and path == "/fcm/unregister":
+            tok = str(body.get("token", "")).strip()
+            mu["fcm"] = [x for x in mu.get("fcm", []) if x != tok]
+            save()
+            return {"ok": True}
 
         # ---------- groups ----------
         def my_group(raw):
@@ -226,12 +338,15 @@ class Handler(BaseHTTPRequestHandler):
                     raise Err(400, str(m) + " isn't your friend")
                 if k not in members:
                     members.append(k)
-            if not members:
-                raise Err(400, "Pick at least one friend")
+            if len(members) < 2:
+                raise Err(400, "Pick at least 2 friends")
             gid = db["next_group"]
             db["next_group"] += 1
             db["groups"][str(gid)] = {"id": gid, "name": name, "owner": me, "members": [me] + members}
             save()
+            push(members, {"type": "group_added", "title": name,
+                           "body": mu["username"] + " added you to the group",
+                           "group_id": gid, "group_name": name})
             return {"id": gid}
 
         if method == "GET" and path == "/groups":
@@ -245,6 +360,7 @@ class Handler(BaseHTTPRequestHandler):
                         last = m
                         break
                 out.append({"id": g["id"], "name": g["name"], "count": len(g["members"]),
+                            "members": [users[k]["username"] for k in g["members"]],
                             "last": last["text"] if last else "",
                             "last_from": users[last["from"]]["username"] if last else "",
                             "_k": last["id"] if last else 0})
@@ -270,7 +386,28 @@ class Handler(BaseHTTPRequestHandler):
             db["next_gmsg"] += 1
             del db["gmessages"][:-10000]
             save()
+            push([m for m in g["members"] if m != me],
+                 {"type": "group", "title": g["name"], "body": mu["username"] + ": " + text,
+                  "group_id": gid, "group_name": g["name"]})
             return {"ok": True}
+
+        if method == "POST" and path == "/groups/invite":
+            gid, g = my_group(body.get("group"))
+            added = []
+            for m in body.get("members", []):
+                k = str(m).strip().lower()
+                if k not in mu["friends"]:
+                    raise Err(400, str(m) + " isn't your friend")
+                if k not in g["members"] and k not in added:
+                    added.append(k)
+            if not added:
+                raise Err(400, "Nobody new to invite")
+            g["members"].extend(added)
+            save()
+            push(added, {"type": "group_added", "title": g["name"],
+                         "body": mu["username"] + " added you to the group",
+                         "group_id": gid, "group_name": g["name"]})
+            return {"added": len(added)}
 
         if method == "POST" and path == "/groups/leave":
             gid, g = my_group(body.get("group"))
@@ -288,5 +425,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    print("Push notifications:", "ON" if SA else "OFF (add service-account.json to turn them on)")
     print(f"Chat server running on port {PORT}")
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
