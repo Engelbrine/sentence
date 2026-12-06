@@ -49,6 +49,7 @@ data class Friend(val name: String, val last: String, val lastFrom: String)
 data class Msg(val id: Int, val from: String, val text: String, val ts: Long)
 data class Group(val id: Int, val name: String, val count: Int, val last: String, val lastFrom: String, val members: List<String> = listOf())
 data class Found(val name: String, val status: String)
+data class Note(val kind: String, val text: String, val who: String = "", val groupId: Int = 0, val groupName: String = "", val id: Int = 0)
 data class MenuEntry(val label: String, val color: Int, val action: () -> Unit)
 
 // Small arrow used by the long-press menu
@@ -102,7 +103,16 @@ class MainActivity : Activity() {
     private lateinit var emptyText: TextView
     private lateinit var bellHolder: FrameLayout
     private lateinit var badge: TextView
-    private lateinit var panel: LinearLayout
+    private lateinit var noteAdapter: NoteAdapter
+    private lateinit var searchBtn: ImageButton
+    private lateinit var chatBottom: LinearLayout
+    private lateinit var chatReadOnly: TextView
+    private var notes = listOf<Note>()
+    private var groupNotes = listOf<Note>()
+    private var sysText = ""
+    private var sysId = 0
+    private var seenNote = 0
+    private var seenSys = 0
     private lateinit var banner1: TextView
     private var menuOverlay: View? = null
 
@@ -258,6 +268,8 @@ class MainActivity : Activity() {
         server = prefs.getString("server", "") ?: ""
         token = prefs.getString("token", "") ?: ""
         me = prefs.getString("me", "") ?: ""
+        seenNote = prefs.getInt("seen_note", 0)
+        seenSys = prefs.getInt("seen_sys", 0)
         loadFonts()
 
         setBars(cGray, cGray)
@@ -317,6 +329,10 @@ class MainActivity : Activity() {
             i.removeExtra("chat")
             openChat(chat)
         }
+        if (i.getStringExtra("system") != null) {
+            i.removeExtra("system")
+            openChatKey("sys", "System")
+        }
         val gid = i.getStringExtra("group_id")
         if (gid != null) {
             val gname = i.getStringExtra("group_name") ?: "Group"
@@ -326,8 +342,7 @@ class MainActivity : Activity() {
         }
         if (i.getStringExtra("requests") != null) {
             i.removeExtra("requests")
-            panel.visibility = View.VISIBLE
-            renderPanel()
+            setTab(2)
         }
     }
 
@@ -447,6 +462,13 @@ class MainActivity : Activity() {
                         else Friend(item.toString(), "", "")
                     }
                     requests = j.getJSONArray("requests").strings()
+                    val nArr = j.optJSONArray("notes")
+                    groupNotes = if (nArr == null) listOf() else (0 until nArr.length()).map {
+                        val o = nArr.getJSONObject(it)
+                        Note("group", "", o.optString("by"), o.optInt("group_id"), o.optString("group_name"), o.optInt("id"))
+                    }
+                    sysText = j.optString("system_text", "")
+                    sysId = j.optInt("system_id", 0)
                     refreshHomeUi()
                 }
             }
@@ -465,11 +487,17 @@ class MainActivity : Activity() {
                 }
             }
         } else {
-            val path = if (who.startsWith("g:")) "/groups/messages?group=" + who.substring(2) + "&since=" + lastId
-            else "/messages?with=$who&since=$lastId"
+            val path = when {
+                who == "sys" -> "/system?since=$lastId"
+                who.startsWith("g:") -> "/groups/messages?group=" + who.substring(2) + "&since=" + lastId
+                else -> "/messages?with=$who&since=$lastId"
+            }
             api("GET", path) { code, j ->
                 if (code == 401) {
                     logout()
+                } else if (code == 404 && who.startsWith("g:") && chatWith == who) {
+                    toast("You're no longer in this group")
+                    closeChat()
                 } else if (code == 200 && chatWith == who) {
                     val arr = j.getJSONArray("messages")
                     var added = false
@@ -576,8 +604,11 @@ class MainActivity : Activity() {
         dismissMenu()
         dismissAdd()
         tab = t
-        titleView.text = if (t == 0) "Chats" else "Groups"
-        friendList.adapter = if (t == 0) friendAdapter else groupAdapter
+        titleView.text = when (t) { 0 -> "Chats"; 1 -> "Groups"; else -> "Notifications" }
+        titleView.textSize = if (t == 2) 24f else 32f
+        searchBtn.visibility = if (t == 2) View.GONE else View.VISIBLE
+        friendList.adapter = when (t) { 0 -> friendAdapter; 1 -> groupAdapter; else -> noteAdapter }
+        if (t == 2) markSeen()
         for ((i, slot) in navSlots.withIndex()) {
             slot.getChildAt(1).visibility = if (i == t) View.VISIBLE else View.INVISIBLE
         }
@@ -587,6 +618,136 @@ class MainActivity : Activity() {
 
     private fun onAddTapped() {
         if (token.isEmpty()) showSignup() else showAddMenu()
+    }
+
+    // ---------- notifications panel ----------
+
+    private fun rebuildNotes() {
+        val list = ArrayList<Note>()
+        if (sysId > 0) list.add(Note("system", sysText))
+        for (r in requests) list.add(Note("request", "", r))
+        list.addAll(groupNotes.sortedByDescending { it.id })
+        notes = list
+    }
+
+    private fun markSeen() {
+        val newNote = maxOf(seenNote, groupNotes.maxOfOrNull { it.id } ?: 0)
+        val newSys = maxOf(seenSys, sysId)
+        if (newNote != seenNote || newSys != seenSys) {
+            seenNote = newNote
+            seenSys = newSys
+            prefs.edit().putInt("seen_note", seenNote).putInt("seen_sys", seenSys).apply()
+        }
+    }
+
+    private fun clearNotes() {
+        groupNotes = listOf()
+        refreshHomeUi()
+        api("POST", "/notes/clear", JSONObject()) { _, _ -> poll() }
+    }
+
+    private fun openNote(n: Note) {
+        when (n.kind) {
+            "system" -> openChatKey("sys", "System")
+            "group" -> openChatKey("g:" + n.groupId, n.groupName)
+        }
+    }
+
+    private fun iconAvatar(res: Int, bg: Int, sizeDp: Int): ImageView {
+        val iv = ImageView(this)
+        iv.setImageResource(res)
+        iv.scaleType = ImageView.ScaleType.FIT_CENTER
+        val p = dp(sizeDp) / 5
+        iv.setPadding(p, p, p, p)
+        iv.background = circleBg(bg)
+        iv.layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        return iv
+    }
+
+    private fun bellAvatar(sizeDp: Int) = iconAvatar(R.drawable.ic_bell_white, cAccent, sizeDp)
+
+    private fun groupAvatar(sizeDp: Int) = iconAvatar(R.drawable.ic_nav_people, Color.BLACK, sizeDp)
+
+    private fun circleButton(icon: Int, color: Int, sizeDp: Int, onClick: () -> Unit): ImageView {
+        val b = ImageView(this)
+        b.setImageResource(icon)
+        b.scaleType = ImageView.ScaleType.FIT_CENTER
+        val p = dp(sizeDp) / 4
+        b.setPadding(p, p, p, p)
+        b.background = circleBg(color)
+        b.setOnClickListener { onClick() }
+        return b
+    }
+
+    private fun buildNoteRow(index: Int, n: Note): FrameLayout {
+        val dark = index % 2 == 1
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.HORIZONTAL
+        card.gravity = Gravity.CENTER_VERTICAL
+        card.minimumHeight = dp(70)
+        card.setPadding(dp(16), dp(10), dp(16), dp(10))
+        card.background = roundBg(if (dark) cDark else cGray, 40)
+
+        when (n.kind) {
+            "system" -> {
+                val name = TextView(this)
+                name.text = "System"
+                name.textSize = 21f
+                name.typeface = fBold
+                name.setTextColor(Color.WHITE)
+                val prev = TextView(this)
+                prev.text = n.text.replace("\n", " ")
+                prev.textSize = 14f
+                prev.typeface = fBold
+                prev.setTextColor(cAccent)
+                prev.maxLines = 1
+                prev.ellipsize = TextUtils.TruncateAt.END
+                val col = LinearLayout(this)
+                col.orientation = LinearLayout.VERTICAL
+                col.addView(name)
+                col.addView(prev)
+                card.addView(bellAvatar(44))
+                card.addView(col, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(12), 0, 0, 0) })
+            }
+            "request" -> {
+                val t = TextView(this)
+                t.text = n.who + " has sent you a friend request"
+                t.textSize = 16f
+                t.typeface = fBold
+                t.setTextColor(Color.WHITE)
+                t.gravity = Gravity.CENTER
+                t.maxLines = 3
+                card.addView(avatar(n.who, 44))
+                card.addView(t, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(10), 0, dp(10), 0) })
+                card.addView(circleButton(R.drawable.ic_close, Color.parseColor("#FF6B6B"), 42) { respond(n.who, false) },
+                    LinearLayout.LayoutParams(dp(42), dp(42)))
+                card.addView(circleButton(R.drawable.ic_check, cAccent, 42) { respond(n.who, true) },
+                    LinearLayout.LayoutParams(dp(42), dp(42)).apply { setMargins(dp(8), 0, 0, 0) })
+            }
+            else -> {
+                val t = TextView(this)
+                t.text = "Hey " + me + ", you've been added to " + n.groupName + " by " + n.who
+                t.textSize = 16f
+                t.typeface = fBold
+                t.setTextColor(Color.WHITE)
+                t.gravity = Gravity.CENTER
+                t.maxLines = 3
+                card.addView(groupAvatar(44))
+                card.addView(t, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(12), 0, dp(4), 0) })
+            }
+        }
+        val outer = FrameLayout(this)
+        outer.setPadding(dp(12), dp(5), dp(12), dp(5))
+        outer.addView(card, FrameLayout.LayoutParams(-1, -2))
+        return outer
+    }
+
+    private inner class NoteAdapter : BaseAdapter() {
+        override fun getCount() = notes.size
+        override fun getItem(position: Int): Any = notes[position]
+        override fun getItemId(position: Int) = position.toLong()
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View =
+            buildNoteRow(position, notes[position])
     }
 
     private fun navIcon(res: Int): ImageView {
@@ -606,11 +767,6 @@ class MainActivity : Activity() {
         slot.addView(ind, LinearLayout.LayoutParams(dp(18), dp(7)).apply { setMargins(0, dp(2), 0, 0) })
         slot.setOnClickListener { onClick() }
         return slot
-    }
-
-    private fun togglePanel() {
-        panel.visibility = if (panel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        renderPanel()
     }
 
     private fun buildHome() {
@@ -634,7 +790,7 @@ class MainActivity : Activity() {
         bar.gravity = Gravity.CENTER_VERTICAL
         bar.setBackgroundColor(cGray)
         bar.setPadding(dp(16), dp(6), dp(4), dp(6))
-        val searchBtn = ImageButton(this)
+        searchBtn = ImageButton(this)
         searchBtn.setImageResource(R.drawable.ic_search)
         searchBtn.scaleType = ImageView.ScaleType.CENTER
         searchBtn.background = null
@@ -650,6 +806,7 @@ class MainActivity : Activity() {
         // Chat list
         friendAdapter = FriendAdapter()
         groupAdapter = GroupAdapter()
+        noteAdapter = NoteAdapter()
         friendList = ListView(this)
         friendList.adapter = friendAdapter
         friendList.divider = null
@@ -657,13 +814,16 @@ class MainActivity : Activity() {
         friendList.clipToPadding = false
         friendList.setPadding(0, dp(10), 0, dp(10))
         friendList.setOnItemClickListener { _, _, pos, _ ->
-            if (tab == 0) friends.getOrNull(pos)?.let { openChat(it.name) }
-            else groups.getOrNull(pos)?.let { openGroup(it) }
+            when (tab) {
+                0 -> friends.getOrNull(pos)?.let { openChat(it.name) }
+                1 -> groups.getOrNull(pos)?.let { openGroup(it) }
+                else -> notes.getOrNull(pos)?.let { openNote(it) }
+            }
         }
         friendList.setOnItemLongClickListener { _, view, pos, _ ->
             if (tab == 0) {
                 if (pos < friends.size) showFriendMenu(pos, view)
-            } else {
+            } else if (tab == 1) {
                 if (pos < groups.size) showGroupMenu(pos, view)
             }
             true
@@ -703,93 +863,35 @@ class MainActivity : Activity() {
         nav.setBackgroundColor(cGray)
         val chatsSlot = navSlot(navIcon(R.drawable.ic_nav_chat), 30, true) { setTab(0) }
         val groupsSlot = navSlot(navIcon(R.drawable.ic_nav_people), 30, false) { setTab(1) }
-        navSlots = listOf(chatsSlot, groupsSlot)
+        val bellSlot = navSlot(bellHolder, 30, false) { setTab(2) }
+        navSlots = listOf(chatsSlot, groupsSlot, bellSlot)
         nav.addView(chatsSlot, LinearLayout.LayoutParams(0, dp(64), 1f))
         nav.addView(groupsSlot, LinearLayout.LayoutParams(0, dp(64), 1f))
         nav.addView(navSlot(add, 44, false) { onAddTapped() }, LinearLayout.LayoutParams(0, dp(64), 1f))
-        nav.addView(navSlot(bellHolder, 30, false) { togglePanel() }, LinearLayout.LayoutParams(0, dp(64), 1f))
+        nav.addView(bellSlot, LinearLayout.LayoutParams(0, dp(64), 1f))
         nav.addView(navSlot(navIcon(R.drawable.ic_nav_person), 30, false) { toast("Profile is coming soon") }, LinearLayout.LayoutParams(0, dp(64), 1f))
         col.addView(nav)
 
         homeView.addView(col, FrameLayout.LayoutParams(-1, -1))
 
-        // Friend request panel (drops down from the top right)
-        panel = LinearLayout(this)
-        panel.orientation = LinearLayout.VERTICAL
-        panel.setPadding(dp(16), dp(14), dp(16), dp(10))
-        panel.background = roundBg(cCard, 20)
-        panel.elevation = dp(12).toFloat()
-        panel.visibility = View.GONE
-        homeView.addView(panel, FrameLayout.LayoutParams(dp(300), -2, Gravity.TOP or Gravity.END).apply { setMargins(0, dp(66), dp(12), 0) })
     }
 
     private fun refreshHomeUi() {
         val loggedIn = token.isNotEmpty()
-        badge.visibility = if (requests.isEmpty()) View.GONE else View.VISIBLE
-        badge.text = requests.size.toString()
+        rebuildNotes()
+        if (tab == 2) markSeen()
+        val unread = requests.size + groupNotes.count { it.id > seenNote } + (if (sysId > seenSys) 1 else 0)
+        badge.visibility = if (unread == 0) View.GONE else View.VISIBLE
+        badge.text = unread.toString()
         friendAdapter.notifyDataSetChanged()
         groupAdapter.notifyDataSetChanged()
+        noteAdapter.notifyDataSetChanged()
         emptyText.text = when {
             !loggedIn -> "Welcome!\nTap + to create an account"
             tab == 0 && friends.isEmpty() -> "No chats yet\nTap the magnifier to find people"
             tab == 1 && groups.isEmpty() -> "No groups yet\nTap + to create one"
+            tab == 2 && notes.isEmpty() -> "Nothing new"
             else -> ""
-        }
-        if (panel.visibility == View.VISIBLE) renderPanel()
-    }
-
-    private fun renderPanel() {
-        panel.removeAllViews()
-        val head = TextView(this)
-        head.text = "Friend requests"
-        head.textSize = 16f
-        head.setTextColor(cText)
-        head.typeface = fBold
-        head.setPadding(0, 0, 0, dp(8))
-        panel.addView(head)
-        if (requests.isEmpty()) {
-            val t = TextView(this)
-            t.text = "Nothing new"
-            t.typeface = fSemi
-            t.setTextColor(cSub)
-            t.setPadding(0, dp(4), 0, dp(8))
-            panel.addView(t)
-            return
-        }
-        for (name in requests) {
-            val label = TextView(this)
-            label.text = name
-            label.textSize = 16f
-            label.setTextColor(cText)
-            label.typeface = fBold
-            val sub = TextView(this)
-            sub.text = "wants to add you"
-            sub.textSize = 13f
-            sub.typeface = fSemi
-            sub.setTextColor(cSub)
-            val who = LinearLayout(this)
-            who.orientation = LinearLayout.VERTICAL
-            who.addView(label)
-            who.addView(sub)
-            val top = LinearLayout(this)
-            top.orientation = LinearLayout.HORIZONTAL
-            top.gravity = Gravity.CENTER_VERTICAL
-            top.addView(avatar(name, 40))
-            top.addView(who, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(12), 0, 0, 0) })
-
-            val buttons = LinearLayout(this)
-            buttons.orientation = LinearLayout.HORIZONTAL
-            buttons.gravity = Gravity.END
-            buttons.setPadding(0, dp(8), 0, 0)
-            buttons.addView(pill("Decline", false) { respond(name, false) })
-            buttons.addView(pill("Accept", true) { respond(name, true) }, LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(8), 0, 0, 0) })
-
-            val item = LinearLayout(this)
-            item.orientation = LinearLayout.VERTICAL
-            item.setPadding(0, dp(6), 0, dp(10))
-            item.addView(top)
-            item.addView(buttons)
-            panel.addView(item)
         }
     }
 
@@ -1199,11 +1301,16 @@ class MainActivity : Activity() {
     // The three-dot menu
     private fun showMenu() {
         val items = ArrayList<String>()
+        if (token.isNotEmpty() && tab == 2) items.add("Clear notifications")
         if (token.isNotEmpty()) items.add("Log out")
         items.add("Server address")
         AlertDialog.Builder(this)
             .setItems(items.toTypedArray()) { _, i ->
-                if (items[i] == "Log out") logout() else showServerDialog()
+                when (items[i]) {
+                    "Clear notifications" -> clearNotes()
+                    "Log out" -> logout()
+                    else -> showServerDialog()
+                }
             }
             .show()
     }
@@ -1238,8 +1345,10 @@ class MainActivity : Activity() {
         friends = listOf()
         groups = listOf()
         requests = listOf()
+        groupNotes = listOf()
+        sysText = ""
+        sysId = 0
         prefs.edit().remove("token").remove("me").apply()
-        panel.visibility = View.GONE
         dismissMenu()
         dismissAdd()
         if (searchView.visibility == View.VISIBLE) closeSearch()
@@ -1458,7 +1567,6 @@ class MainActivity : Activity() {
     private fun openSearch() {
         dismissMenu()
         dismissAdd()
-        panel.visibility = View.GONE
         homeView.visibility = View.GONE
         searchView.visibility = View.VISIBLE
         setBars(cGray, Color.WHITE)
@@ -1551,7 +1659,18 @@ class MainActivity : Activity() {
         bottom.elevation = dp(4).toFloat()
         bottom.addView(input, LinearLayout.LayoutParams(0, -2, 1f))
         bottom.addView(send, LinearLayout.LayoutParams(dp(46), dp(46)).apply { setMargins(dp(8), 0, 0, 0) })
+        chatBottom = bottom
         chatView.addView(bottom)
+        chatReadOnly = TextView(this)
+        chatReadOnly.text = "Only System can post here"
+        chatReadOnly.textSize = 14f
+        chatReadOnly.typeface = fSemi
+        chatReadOnly.setTextColor(cSub)
+        chatReadOnly.gravity = Gravity.CENTER
+        chatReadOnly.setPadding(dp(16), dp(16), dp(16), dp(16))
+        chatReadOnly.setBackgroundColor(cCard)
+        chatReadOnly.visibility = View.GONE
+        chatView.addView(chatReadOnly)
     }
 
     private fun openGroup(g: Group) = openChatKey("g:" + g.id, g.name)
@@ -1568,8 +1687,9 @@ class MainActivity : Activity() {
         chatAdapter.notifyDataSetChanged()
         chatTitle.text = title
         chatAvatarHolder.removeAllViews()
-        chatAvatarHolder.addView(avatar(title, 40), FrameLayout.LayoutParams(-1, -1))
-        panel.visibility = View.GONE
+        chatAvatarHolder.addView(if (key == "sys") bellAvatar(40) else avatar(title, 40), FrameLayout.LayoutParams(-1, -1))
+        chatBottom.visibility = if (key == "sys") View.GONE else View.VISIBLE
+        chatReadOnly.visibility = if (key == "sys") View.VISIBLE else View.GONE
         homeView.visibility = View.GONE
         chatView.visibility = View.VISIBLE
         setBars(cBg, cBg)
@@ -1591,7 +1711,6 @@ class MainActivity : Activity() {
         when {
             menuOverlay != null -> dismissMenu()
             addOverlay != null -> dismissAdd()
-            panel.visibility == View.VISIBLE -> panel.visibility = View.GONE
             searchView.visibility == View.VISIBLE -> closeSearch()
             chatWith != null -> closeChat()
             else -> super.onBackPressed()

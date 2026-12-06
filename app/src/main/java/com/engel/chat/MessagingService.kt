@@ -55,6 +55,9 @@ class MessagingService : FirebaseMessagingService() {
                 Notifier.show(this, "groups", ("ga" + gid).hashCode(), title, body,
                     mapOf("group_id" to gid, "group_name" to (d["group_name"] ?: "Group")))
             }
+            "system" -> {
+                Notifier.show(this, "messages", "system".hashCode(), title, body, mapOf("system" to "1"))
+            }
             "request" -> {
                 val from = d["from"] ?: ""
                 Notifier.show(this, "requests", ("req:" + from).hashCode(), title, body, mapOf("requests" to "1"))
