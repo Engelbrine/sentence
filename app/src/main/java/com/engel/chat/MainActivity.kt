@@ -1370,6 +1370,9 @@ class MainActivity : Activity() {
             val radii = if (mine) floatArrayOf(r, r, r, r, s, s, r, r) else floatArrayOf(r, r, r, r, r, r, s, s)
 
             val tv = TextView(this@MainActivity)
+            tv.autoLinkMask = android.text.util.Linkify.WEB_URLS
+            tv.movementMethod = android.text.method.LinkMovementMethod.getInstance()
+            tv.setLinkTextColor(if (mine) Color.WHITE else cAccent)
             tv.text = m.text
             tv.textSize = 16f
             tv.maxWidth = dp(270)
