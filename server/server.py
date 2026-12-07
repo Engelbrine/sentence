@@ -406,6 +406,25 @@ class Handler(BaseHTTPRequestHandler):
             save()
             return {"username": new}
 
+        if method == "GET" and path == "/users/profile":
+            key = q.get("user", [""])[0].strip().lower()
+            u = users.get(key)
+            if not u:
+                raise Err(404, "No such user")
+            if key == me:
+                rel = "me"
+            elif key in mu["friends"]:
+                rel = "friend"
+            elif any(r["from"] == me and r["to"] == key for r in db["requests"]):
+                rel = "sent"
+            elif any(r["from"] == key and r["to"] == me for r in db["requests"]):
+                rel = "incoming"
+            else:
+                rel = "none"
+            return {"username": u["username"], "bio": u.get("bio", ""), "status": u.get("status", ""),
+                    "avatar_v": u.get("avatar_v", 0), "friends": len(u["friends"]), "stars": 0,
+                    "relation": rel}
+
         if method == "GET" and path == "/system":
             since = int(q.get("since", ["0"])[0])
             return {"messages": [{"id": m["id"], "from": "System", "text": m["text"], "ts": m["ts"]}
