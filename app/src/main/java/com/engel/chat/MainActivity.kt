@@ -79,6 +79,44 @@ private class TriangleView(context: Context, private val color: Int, private val
     }
 }
 
+// A chat bubble: rounded box with a little tail on the bottom corner
+private class BubbleText(context: Context, private val fill: Int, private val mine: Boolean, private val u: Float) : TextView(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    init {
+        paint.color = fill
+        paint.style = Paint.Style.FILL
+        val tail = (8 * u).toInt()
+        setPadding((14 * u).toInt() + (if (mine) 0 else tail), (10 * u).toInt(),
+            (14 * u).toInt() + (if (mine) tail else 0), (10 * u).toInt())
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val t = 8 * u
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val left = if (mine) 0f else t
+        val right = if (mine) w - t else w
+        val r = 22 * u
+        canvas.drawRoundRect(left, 0f, right, h, r, r, paint)
+        val path = Path()
+        if (mine) {
+            path.moveTo(right - 1 * u, h - 22 * u)
+            path.quadTo(right - 1 * u, h - 3 * u, w, h)
+            path.lineTo(right - 20 * u, h)
+            path.lineTo(right - 20 * u, h - 8 * u)
+        } else {
+            path.moveTo(left + 1 * u, h - 22 * u)
+            path.quadTo(left + 1 * u, h - 3 * u, 0f, h)
+            path.lineTo(left + 20 * u, h)
+            path.lineTo(left + 20 * u, h - 8 * u)
+        }
+        path.close()
+        canvas.drawPath(path, paint)
+        super.onDraw(canvas)
+    }
+}
+
 class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var prefs: android.content.SharedPreferences
@@ -136,6 +174,21 @@ class MainActivity : Activity() {
     private lateinit var pName: TextView
     private lateinit var pFriends: TextView
     private lateinit var pBio: TextView
+    private lateinit var otherView: LinearLayout
+    private lateinit var oAvatarHolder: FrameLayout
+    private lateinit var oBubble: TextView
+    private lateinit var oName: TextView
+    private lateinit var oFriends: TextView
+    private lateinit var oBio: TextView
+    private lateinit var oAction: FrameLayout
+    private var otherUser = ""
+    private var otherName = ""
+    private var otherRel = "loading"
+    private var otherBioText = ""
+    private var otherStatusText = ""
+    private var otherAvatarV = 0
+    private var otherFriendCount = 0
+    private var shownOther = ""
     private lateinit var banner1: TextView
     private var menuOverlay: View? = null
 
@@ -218,6 +271,13 @@ class MainActivity : Activity() {
         iv.setImageBitmap(bmp)
         iv.scaleType = ImageView.ScaleType.FIT_CENTER
         iv.layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        return iv
+    }
+
+    // Same as avatar(), but tapping it opens that person's profile
+    private fun avatarLink(name: String, sizeDp: Int): ImageView {
+        val iv = avatar(name, sizeDp)
+        iv.setOnClickListener { openProfile(name) }
         return iv
     }
 
@@ -317,11 +377,14 @@ class MainActivity : Activity() {
         buildHome()
         buildChat()
         buildSearch()
+        buildOther()
         root.addView(homeView, FrameLayout.LayoutParams(-1, -1))
         root.addView(chatView, FrameLayout.LayoutParams(-1, -1))
         root.addView(searchView, FrameLayout.LayoutParams(-1, -1))
+        root.addView(otherView, FrameLayout.LayoutParams(-1, -1))
         chatView.visibility = View.GONE
         searchView.visibility = View.GONE
+        otherView.visibility = View.GONE
         refreshHomeUi()
         refreshServer(force = true)
         ready = true
@@ -610,7 +673,7 @@ class MainActivity : Activity() {
         card.minimumHeight = dp(70)
         card.setPadding(dp(16), dp(10), dp(20), dp(10))
         card.background = roundBg(if (dark) cDark else cGray, 40)
-        card.addView(if (isGroup) defaultAvatar(44) else avatar(title, 44))
+        card.addView(if (isGroup) defaultAvatar(44) else avatarLink(title, 44))
         card.addView(col, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(12), 0, 0, 0) })
         if (trailing.isNotEmpty()) {
             val tr = TextView(this)
@@ -769,7 +832,7 @@ class MainActivity : Activity() {
                 t.setTextColor(Color.WHITE)
                 t.gravity = Gravity.CENTER
                 t.maxLines = 3
-                card.addView(avatar(n.who, 44))
+                card.addView(avatarLink(n.who, 44))
                 card.addView(t, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(10), 0, dp(10), 0) })
                 card.addView(circleButton(R.drawable.ic_close, Color.parseColor("#FF6B6B"), 42) { respond(n.who, false) },
                     LinearLayout.LayoutParams(dp(42), dp(42)))
@@ -1415,6 +1478,7 @@ class MainActivity : Activity() {
         prefs.edit().remove("token").remove("me").apply()
         dismissMenu()
         dismissAdd()
+        otherView.visibility = View.GONE
         if (searchView.visibility == View.VISIBLE) closeSearch()
         closeChat()
         refreshHomeUi()
@@ -1429,45 +1493,31 @@ class MainActivity : Activity() {
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
             val m = msgs[position]
             val mine = m.from.equals(me, ignoreCase = true)
-            val r = dp(18).toFloat()
-            val s = dp(5).toFloat()
-            val radii = if (mine) floatArrayOf(r, r, r, r, s, s, r, r) else floatArrayOf(r, r, r, r, r, r, s, s)
-
-            val tv = TextView(this@MainActivity)
+            val tv = BubbleText(this@MainActivity, if (mine) cAccent else cGray, mine, resources.displayMetrics.density)
             tv.autoLinkMask = android.text.util.Linkify.WEB_URLS
             tv.movementMethod = android.text.method.LinkMovementMethod.getInstance()
             tv.setLinkTextColor(if (mine) Color.WHITE else cAccent)
             tv.text = m.text
             tv.textSize = 16f
-            tv.maxWidth = dp(270)
-            tv.setPadding(dp(14), dp(9), dp(14), dp(9))
-            tv.setTextColor(if (mine) Color.WHITE else cText)
-            tv.background = GradientDrawable().apply {
-                setColor(if (mine) cAccent else cCard)
-                cornerRadii = radii
-            }
+            tv.typeface = fBold
+            tv.gravity = Gravity.CENTER
+            tv.maxWidth = dp(290)
+            tv.setTextColor(if (mine) Color.WHITE else Color.BLACK)
+
             val row = LinearLayout(this@MainActivity)
             row.orientation = LinearLayout.VERTICAL
             row.gravity = if (mine) Gravity.END else Gravity.START
-            row.setPadding(dp(12), dp(3), dp(12), dp(3))
+            row.setPadding(dp(10), dp(5), dp(10), dp(5))
             if (!mine && chatWith?.startsWith("g:") == true) {
                 val n = TextView(this@MainActivity)
                 n.text = m.from
                 n.textSize = 12f
+                n.typeface = fBold
                 n.setTextColor(cSub)
-                n.setTypeface(null, Typeface.BOLD)
-                n.setPadding(dp(6), 0, dp(6), dp(2))
+                n.setPadding(dp(14), 0, dp(6), dp(2))
                 row.addView(n)
             }
             row.addView(tv)
-            if (m.ts > 0) {
-                val t = TextView(this@MainActivity)
-                t.text = timeFmt.format(Date(m.ts * 1000))
-                t.textSize = 11f
-                t.setTextColor(cSub)
-                t.setPadding(dp(6), dp(2), dp(6), 0)
-                row.addView(t)
-            }
             return row
         }
     }
@@ -1477,9 +1527,9 @@ class MainActivity : Activity() {
     private fun setChatAvatar(key: String, title: String) {
         chatAvatarHolder.removeAllViews()
         val v: View = when {
-            key == "sys" -> bellAvatar(40)
-            key.startsWith("g:") -> defaultAvatar(40)
-            else -> avatar(title, 40)
+            key == "sys" -> bellAvatar(46)
+            key.startsWith("g:") -> defaultAvatar(46)
+            else -> avatarLink(title, 46)
         }
         chatAvatarHolder.addView(v, FrameLayout.LayoutParams(-1, -1))
     }
@@ -1541,6 +1591,7 @@ class MainActivity : Activity() {
         searchAdapter.notifyDataSetChanged()
         chatAdapter.notifyDataSetChanged()
         if (tab == 3) renderProfile()
+        if (otherView.visibility == View.VISIBLE) renderOther()
         val cw = chatWith
         if (cw != null && !cw.startsWith("g:") && cw != "sys") setChatAvatar(cw, cw)
     }
@@ -1570,7 +1621,7 @@ class MainActivity : Activity() {
         box.addView(pAvatarHolder, FrameLayout.LayoutParams(dp(150), dp(150), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         box.addView(penBadge(26) { pickImage() }, FrameLayout.LayoutParams(dp(26), dp(26), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
             topMargin = dp(55)
-            leftMargin = dp(102)
+            leftMargin = dp(51)
         })
         pBubble = TextView(this)
         pBubble.textSize = 18f
@@ -1850,6 +1901,219 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    // ---------- someone else's profile ----------
+
+    private fun buildOther() {
+        otherView = LinearLayout(this)
+        otherView.orientation = LinearLayout.VERTICAL
+        otherView.setBackgroundColor(Color.WHITE)
+        otherView.isClickable = true
+
+        val back = ImageButton(this)
+        back.setImageResource(R.drawable.ic_chevron)
+        back.scaleType = ImageView.ScaleType.CENTER
+        back.background = null
+        back.setOnClickListener { closeOther() }
+        val title = TextView(this)
+        title.text = "Profile"
+        title.textSize = 32f
+        title.typeface = fBold
+        title.setTextColor(cAccent)
+        title.gravity = Gravity.CENTER
+        val more = ImageButton(this)
+        more.setImageResource(R.drawable.ic_more)
+        more.scaleType = ImageView.ScaleType.CENTER
+        more.background = null
+        more.setOnClickListener { soon("This menu") }
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.gravity = Gravity.CENTER_VERTICAL
+        bar.setBackgroundColor(cGray)
+        bar.setPadding(dp(4), dp(6), dp(4), dp(6))
+        bar.addView(back, LinearLayout.LayoutParams(dp(48), dp(48)))
+        bar.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(more, LinearLayout.LayoutParams(dp(48), dp(48)))
+        otherView.addView(bar)
+
+        val scroll = ScrollView(this)
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.gravity = Gravity.CENTER_HORIZONTAL
+        col.setPadding(dp(20), dp(8), dp(20), dp(24))
+
+        val box = FrameLayout(this)
+        oAvatarHolder = FrameLayout(this)
+        box.addView(oAvatarHolder, FrameLayout.LayoutParams(dp(150), dp(150), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+        oBubble = TextView(this)
+        oBubble.textSize = 18f
+        oBubble.typeface = fBold
+        oBubble.setTextColor(Color.BLACK)
+        oBubble.maxLines = 1
+        oBubble.maxWidth = dp(200)
+        oBubble.ellipsize = TextUtils.TruncateAt.END
+        oBubble.setPadding(dp(18), dp(10), dp(18), dp(10))
+        val r = dp(22).toFloat()
+        val t = dp(3).toFloat()
+        oBubble.background = GradientDrawable().apply {
+            setColor(cAccent)
+            cornerRadii = floatArrayOf(r, r, r, r, t, t, r, r)
+        }
+        box.addView(oBubble, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(12) })
+        // the + for adding them as a friend sits to the right of the picture
+        oAction = FrameLayout(this)
+        box.addView(oAction, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = dp(90)
+            leftMargin = dp(114)
+        })
+        col.addView(box, LinearLayout.LayoutParams(-1, dp(190)))
+
+        oName = TextView(this)
+        oName.textSize = 28f
+        oName.typeface = fBold
+        oName.setTextColor(Color.BLACK)
+        col.addView(oName, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) })
+
+        val stats = LinearLayout(this)
+        stats.orientation = LinearLayout.HORIZONTAL
+        stats.gravity = Gravity.CENTER
+        fun stat(label: String): TextView {
+            val num = TextView(this)
+            num.textSize = 22f
+            num.typeface = fBold
+            num.setTextColor(Color.BLACK)
+            num.gravity = Gravity.CENTER
+            val lab = TextView(this)
+            lab.text = label
+            lab.textSize = 20f
+            lab.typeface = fBold
+            lab.setTextColor(Color.BLACK)
+            lab.gravity = Gravity.CENTER
+            val c = LinearLayout(this)
+            c.orientation = LinearLayout.VERTICAL
+            c.gravity = Gravity.CENTER
+            c.addView(num)
+            c.addView(lab)
+            stats.addView(c, LinearLayout.LayoutParams(dp(114), -2))
+            return num
+        }
+        oFriends = stat("Friends")
+        stat("Stars").text = "0"
+        col.addView(stats, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(18) })
+
+        oBio = TextView(this)
+        oBio.textSize = 17f
+        oBio.typeface = fReg
+        oBio.setTextColor(Color.WHITE)
+        oBio.minHeight = dp(190)
+        oBio.gravity = Gravity.TOP or Gravity.START
+        oBio.setPadding(dp(18), dp(16), dp(18), dp(16))
+        oBio.background = GradientDrawable().apply {
+            setColor(cDark)
+            cornerRadius = dp(28).toFloat()
+            setStroke(dp(4), cAccent)
+        }
+        col.addView(oBio, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+
+        scroll.addView(col)
+        otherView.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+    }
+
+    private fun openProfile(name: String) {
+        if (token.isEmpty()) return
+        dismissMenu()
+        dismissAdd()
+        otherUser = name
+        otherName = name
+        otherRel = "loading"
+        otherBioText = ""
+        otherStatusText = ""
+        otherAvatarV = avatarVers[name.lowercase()] ?: 0
+        otherFriendCount = 0
+        shownOther = ""
+        renderOther()
+        otherView.visibility = View.VISIBLE
+        setBars(cGray, Color.WHITE)
+        api("GET", "/users/profile?user=" + Uri.encode(name)) { code, j ->
+            if (otherView.visibility == View.VISIBLE && otherUser == name) {
+                if (code == 200) {
+                    otherName = j.optString("username", name)
+                    otherBioText = j.optString("bio", "")
+                    otherStatusText = j.optString("status", "")
+                    otherAvatarV = j.optInt("avatar_v", 0)
+                    otherFriendCount = j.optInt("friends", 0)
+                    otherRel = j.optString("relation", "none")
+                    avatarVers[name.lowercase()] = otherAvatarV
+                    renderOther()
+                } else {
+                    toast("Can't load this profile")
+                    closeOther()
+                }
+            }
+        }
+    }
+
+    private fun closeOther() {
+        otherView.visibility = View.GONE
+        if (chatView.visibility == View.VISIBLE || searchView.visibility == View.VISIBLE) setBars(cGray, Color.WHITE)
+        else setBars(cGray, cGray)
+    }
+
+    private fun renderOther() {
+        oName.text = "@" + otherName
+        oFriends.text = otherFriendCount.toString()
+        oBio.text = if (otherBioText.isEmpty()) "No description" else otherBioText
+        oBio.alpha = if (otherBioText.isEmpty()) 0.7f else 1f
+        oBubble.visibility = if (otherStatusText.isEmpty()) View.GONE else View.VISIBLE
+        oBubble.text = otherStatusText
+        oBubble.post { oBubble.translationX = -(dp(46) + oBubble.width / 2f) }
+
+        val bmp = if (otherAvatarV > 0) avatarBitmap(otherUser, otherAvatarV) else null
+        val key = otherUser + ":" + otherAvatarV + ":" + (bmp != null)
+        if (key != shownOther) {
+            shownOther = key
+            oAvatarHolder.removeAllViews()
+            val view: ImageView
+            if (bmp != null) {
+                view = ImageView(this)
+                view.setImageBitmap(bmp)
+                view.scaleType = ImageView.ScaleType.FIT_CENTER
+            } else {
+                view = defaultAvatar(150)
+            }
+            oAvatarHolder.addView(view, FrameLayout.LayoutParams(-1, -1))
+        }
+
+        oAction.removeAllViews()
+        when (otherRel) {
+            "none", "incoming" -> {
+                val add = ImageView(this)
+                add.setImageResource(R.drawable.ic_plus)
+                add.scaleType = ImageView.ScaleType.CENTER
+                add.background = circleBg(cAccent)
+                add.setOnClickListener { addFromProfile() }
+                oAction.addView(add, FrameLayout.LayoutParams(dp(50), dp(50)))
+            }
+            "sent" -> oAction.addView(pill("Request sent", false) { }, FrameLayout.LayoutParams(-2, -2))
+        }
+    }
+
+    private fun addFromProfile() {
+        val who = otherUser
+        api("POST", "/friends/add", JSONObject().put("username", who)) { code, j ->
+            if (code == 200) {
+                val msg = j.optString("message", "Done")
+                toast(msg)
+                if (otherUser == who) {
+                    otherRel = if (msg.contains("now friends")) "friend" else "sent"
+                    renderOther()
+                }
+                poll()
+            } else {
+                toast(j.optString("error", "Can't reach the server"))
+            }
+        }
+    }
+
     // ---------- search screen ----------
 
     private inner class SearchAdapter : BaseAdapter() {
@@ -1872,7 +2136,7 @@ class MainActivity : Activity() {
             card.minimumHeight = dp(60)
             card.setPadding(dp(14), dp(8), dp(14), dp(8))
             card.background = roundBg(cGray, 40)
-            card.addView(avatar(f.name, 36))
+            card.addView(avatarLink(f.name, 36))
             card.addView(name, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(12), 0, dp(8), 0) })
             if (f.status == "friend" || f.status == "sent") {
                 val st = TextView(this@MainActivity)
@@ -2040,24 +2304,29 @@ class MainActivity : Activity() {
     private fun buildChat() {
         chatView = LinearLayout(this)
         chatView.orientation = LinearLayout.VERTICAL
+        chatView.setBackgroundColor(Color.WHITE)
 
-        val back = ImageButton(this)
-        back.setImageResource(R.drawable.ic_back)
-        back.scaleType = ImageView.ScaleType.CENTER
-        back.background = null
-        back.setOnClickListener { closeChat() }
+        // top bar: picture, name, three dots
         chatAvatarHolder = FrameLayout(this)
         chatTitle = TextView(this)
-        chatTitle.textSize = 19f
-        chatTitle.setTextColor(cText)
-        chatTitle.setTypeface(null, Typeface.BOLD)
+        chatTitle.textSize = 26f
+        chatTitle.typeface = fBold
+        chatTitle.setTextColor(Color.BLACK)
+        chatTitle.maxLines = 1
+        chatTitle.ellipsize = TextUtils.TruncateAt.END
+        val more = ImageButton(this)
+        more.setImageResource(R.drawable.ic_more)
+        more.scaleType = ImageView.ScaleType.CENTER
+        more.background = null
+        more.setOnClickListener { soon("This menu") }
         val bar = LinearLayout(this)
         bar.orientation = LinearLayout.HORIZONTAL
         bar.gravity = Gravity.CENTER_VERTICAL
-        bar.setPadding(dp(4), dp(8), dp(16), dp(8))
-        bar.addView(back, LinearLayout.LayoutParams(dp(48), dp(48)))
-        bar.addView(chatAvatarHolder, LinearLayout.LayoutParams(dp(40), dp(40)))
-        bar.addView(chatTitle, LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(12), 0, 0, 0) })
+        bar.setBackgroundColor(cGray)
+        bar.setPadding(dp(14), dp(10), dp(4), dp(10))
+        bar.addView(chatAvatarHolder, LinearLayout.LayoutParams(dp(46), dp(46)))
+        bar.addView(chatTitle, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(12), 0, 0, 0) })
+        bar.addView(more, LinearLayout.LayoutParams(dp(48), dp(48)))
         chatView.addView(bar)
 
         banner2 = makeBanner()
@@ -2069,15 +2338,30 @@ class MainActivity : Activity() {
         chatList.divider = null
         chatList.setSelector(android.R.color.transparent)
         chatList.clipToPadding = false
+        chatList.isStackFromBottom = true
         chatList.setPadding(0, dp(8), 0, dp(8))
         chatView.addView(chatList, LinearLayout.LayoutParams(-1, 0, 1f))
 
+        // bottom: + button, message box, send button
+        val plus = ImageView(this)
+        plus.setImageResource(R.drawable.ic_plus)
+        plus.scaleType = ImageView.ScaleType.CENTER
+        plus.background = circleBg(cAccent)
+        plus.setOnClickListener { soon("Attachments") }
+
         val input = EditText(this)
         input.hint = "Message"
+        input.textSize = 16f
+        input.typeface = fBold
+        input.setTextColor(Color.BLACK)
         input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         input.maxLines = 4
-        input.setPadding(dp(18), dp(11), dp(18), dp(11))
-        input.background = roundBg(cBg, 24)
+        input.setPadding(dp(18), dp(10), dp(18), dp(10))
+        input.background = GradientDrawable().apply {
+            setColor(Color.WHITE)
+            cornerRadius = dp(26).toFloat()
+            setStroke(dp(3), cAccent)
+        }
 
         val send = ImageButton(this)
         send.setImageResource(R.drawable.ic_send)
@@ -2101,13 +2385,14 @@ class MainActivity : Activity() {
         val bottom = LinearLayout(this)
         bottom.orientation = LinearLayout.HORIZONTAL
         bottom.gravity = Gravity.CENTER_VERTICAL
-        bottom.setPadding(dp(10), dp(8), dp(10), dp(8))
-        bottom.setBackgroundColor(cCard)
-        bottom.elevation = dp(4).toFloat()
-        bottom.addView(input, LinearLayout.LayoutParams(0, -2, 1f))
-        bottom.addView(send, LinearLayout.LayoutParams(dp(46), dp(46)).apply { setMargins(dp(8), 0, 0, 0) })
+        bottom.setPadding(dp(8), dp(8), dp(8), dp(8))
+        bottom.setBackgroundColor(Color.WHITE)
+        bottom.addView(plus, LinearLayout.LayoutParams(dp(46), dp(46)))
+        bottom.addView(input, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(8), 0, dp(8), 0) })
+        bottom.addView(send, LinearLayout.LayoutParams(dp(46), dp(46)))
         chatBottom = bottom
         chatView.addView(bottom)
+
         chatReadOnly = TextView(this)
         chatReadOnly.text = "Only System can post here"
         chatReadOnly.textSize = 14f
@@ -2115,7 +2400,7 @@ class MainActivity : Activity() {
         chatReadOnly.setTextColor(cSub)
         chatReadOnly.gravity = Gravity.CENTER
         chatReadOnly.setPadding(dp(16), dp(16), dp(16), dp(16))
-        chatReadOnly.setBackgroundColor(cCard)
+        chatReadOnly.setBackgroundColor(Color.WHITE)
         chatReadOnly.visibility = View.GONE
         chatView.addView(chatReadOnly)
     }
@@ -2128,6 +2413,7 @@ class MainActivity : Activity() {
         dismissMenu()
         dismissAdd()
         searchView.visibility = View.GONE
+        otherView.visibility = View.GONE
         chatWith = key
         lastId = 0
         msgs.clear()
@@ -2139,7 +2425,7 @@ class MainActivity : Activity() {
         chatReadOnly.visibility = if (key == "sys") View.VISIBLE else View.GONE
         homeView.visibility = View.GONE
         chatView.visibility = View.VISIBLE
-        setBars(cBg, cBg)
+        setBars(cGray, Color.WHITE)
         poll()
     }
 
@@ -2156,6 +2442,7 @@ class MainActivity : Activity() {
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
         when {
+            otherView.visibility == View.VISIBLE -> closeOther()
             menuOverlay != null -> dismissMenu()
             addOverlay != null -> dismissAdd()
             searchView.visibility == View.VISIBLE -> closeSearch()
