@@ -206,6 +206,9 @@ def rename_user(old, new_name):
         rd = u.get("read", {})
         if old in rd:
             rd[new] = rd.pop(old)
+        nt = u.get("notif", {})
+        if old in nt:
+            nt[new] = nt.pop(old)
     for r in db["requests"]:
         if r["from"] == old:
             r["from"] = new
@@ -227,6 +230,12 @@ def rename_user(old, new_name):
         os.replace(os.path.join(AVATAR_DIR, old + ".jpg"), os.path.join(AVATAR_DIR, new + ".jpg"))
     except OSError:
         pass
+
+
+def notif_for(u, key):
+    """Per-chat notification switches for user u (all on unless changed)."""
+    d = u.get("notif", {}).get(key, {})
+    return {k: d.get(k, True) for k in ("mentions", "images", "calls", "voice")}
 
 
 class Err(Exception):
@@ -374,6 +383,7 @@ class Handler(BaseHTTPRequestHandler):
                         "last_ts": m.get("ts", 0) if m else 0,
                         "unread": d["unread"], "status": status,
                         "muted": f in mu.get("muted", []),
+                        "notif": notif_for(mu, f),
                         "avatar_v": users[f].get("avatar_v", 0),
                         "_k": m["id"] if m else 0}
             entries = sorted((friend_entry(f) for f in mu["friends"]),
@@ -438,6 +448,40 @@ class Handler(BaseHTTPRequestHandler):
             db["users"][new.lower()]["name_changed"] = int(now())
             save()
             return {"username": new}
+
+        if method == "POST" and path == "/notif":
+            chat = str(body.get("chat", "")).strip().lower()
+            setting = str(body.get("setting", ""))
+            if chat.startswith("g:"):
+                g = db["groups"].get(chat[2:])
+                if not g or me not in g["members"]:
+                    raise Err(404, "No such chat")
+            elif chat not in mu["friends"]:
+                raise Err(404, "No such chat")
+            if setting == "chats":
+                lst = [x for x in mu.get("muted", []) if x != chat]
+                if not body.get("on"):
+                    lst.append(chat)
+                mu["muted"] = lst
+            elif setting in ("mentions", "images", "calls", "voice"):
+                mu.setdefault("notif", {}).setdefault(chat, {})[setting] = bool(body.get("on"))
+            else:
+                raise Err(400, "Unknown setting")
+            save()
+            return {"ok": True}
+
+        if method == "POST" and path == "/friends/remove":
+            t = str(body.get("username", "")).strip().lower()
+            if t not in mu["friends"]:
+                raise Err(404, "You're not friends")
+            mu["friends"].remove(t)
+            if me in users[t]["friends"]:
+                users[t]["friends"].remove(me)
+            db["requests"] = [r for r in db["requests"] if {r["from"], r["to"]} != {me, t}]
+            mu["muted"] = [x for x in mu.get("muted", []) if x != t]
+            users[t]["muted"] = [x for x in users[t].get("muted", []) if x != me]
+            save()
+            return {"ok": True}
 
         if method == "POST" and path == "/mute":
             chat = str(body.get("chat", "")).strip().lower()
@@ -651,6 +695,7 @@ class Handler(BaseHTTPRequestHandler):
                             "members": [users[k]["username"] for k in g["members"]],
                             "unread": unread, "last_ts": last.get("ts", 0) if last else 0,
                             "muted": ("g:" + gid) in mu.get("muted", []),
+                            "notif": notif_for(mu, "g:" + gid),
                             "last": last["text"] if last else "",
                             "last_from": users[last["from"]]["username"] if last else "",
                             "_k": last["id"] if last else 0})
@@ -712,6 +757,7 @@ class Handler(BaseHTTPRequestHandler):
             g["members"].remove(me)
             g.get("read", {}).pop(me, None)
             mu["muted"] = [x for x in mu.get("muted", []) if x != "g:" + gid]
+            mu.get("notif", {}).pop("g:" + gid, None)
             if not g["members"]:
                 del db["groups"][gid]
                 db["gmessages"] = [m for m in db["gmessages"] if str(m["group"]) != gid]
