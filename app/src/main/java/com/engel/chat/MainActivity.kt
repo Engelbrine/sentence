@@ -2,6 +2,7 @@ package com.engel.chat
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -15,6 +16,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -30,6 +32,7 @@ import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.BaseAdapter
@@ -52,11 +55,12 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+data class Prefs(val mentions: Boolean = true, val images: Boolean = true, val calls: Boolean = true, val voice: Boolean = true)
 data class Friend(val name: String, val last: String, val lastFrom: String, val avatarV: Int = 0,
-                  val unread: Int = 0, val lastTs: Long = 0, val status: String = "", val muted: Boolean = false)
+                  val unread: Int = 0, val lastTs: Long = 0, val status: String = "", val muted: Boolean = false, val prefs: Prefs = Prefs())
 data class Msg(val id: Int, val from: String, val text: String, val ts: Long)
 data class Group(val id: Int, val name: String, val count: Int, val last: String, val lastFrom: String, val members: List<String> = listOf(),
-                 val unread: Int = 0, val lastTs: Long = 0, val muted: Boolean = false)
+                 val unread: Int = 0, val lastTs: Long = 0, val muted: Boolean = false, val prefs: Prefs = Prefs())
 data class Found(val name: String, val status: String, val avatarV: Int = 0)
 data class Note(val kind: String, val text: String, val who: String = "", val groupId: Int = 0, val groupName: String = "", val id: Int = 0, val ts: Long = 0)
 data class MenuEntry(val label: String, val color: Int, val action: () -> Unit)
@@ -78,6 +82,29 @@ private class TriangleView(context: Context, private val color: Int, private val
         }
         path.close()
         canvas.drawPath(path, p)
+    }
+}
+
+// Gray pill with a round knob: yellow on the right = on, red on the left = off
+private class SwitchView(context: Context, private var on: Boolean, private val onChange: (Boolean) -> Unit) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    init {
+        setOnClickListener {
+            on = !on
+            invalidate()
+            onChange(on)
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        paint.color = Color.parseColor("#B3B3B3")
+        canvas.drawRoundRect(0f, 0f, w, h, h / 2, h / 2, paint)
+        paint.color = if (on) Color.parseColor("#FFD966") else Color.parseColor("#FF6B6B")
+        val rad = h / 2 - h * 0.15f
+        canvas.drawCircle(if (on) w - h / 2 else h / 2, h / 2, rad, paint)
     }
 }
 
@@ -527,7 +554,7 @@ class MainActivity : Activity() {
                             avatarVers[item.getString("username").lowercase()] = av
                             Friend(item.getString("username"), item.optString("last", ""), item.optString("last_from", ""), av,
                                 item.optInt("unread", 0), item.optLong("last_ts", 0), item.optString("status", ""),
-                                item.optBoolean("muted", false))
+                                item.optBoolean("muted", false), parsePrefs(item.optJSONObject("notif")))
                         } else {
                             Friend(item.toString(), "", "")
                         }
@@ -561,7 +588,8 @@ class MainActivity : Activity() {
                             Group(o.getInt("id"), o.getString("name"), o.getInt("count"),
                                 o.optString("last", ""), o.optString("last_from", ""),
                                 o.optJSONArray("members")?.strings() ?: listOf(),
-                                o.optInt("unread", 0), o.optLong("last_ts", 0), o.optBoolean("muted", false))
+                                o.optInt("unread", 0), o.optLong("last_ts", 0), o.optBoolean("muted", false),
+                                parsePrefs(o.optJSONObject("notif")))
                         }
                         refreshHomeUi()
                     }
@@ -1091,6 +1119,142 @@ class MainActivity : Activity() {
 
     private fun soon(what: String) = toast("$what is coming soon")
 
+    private val cDialog = Color.parseColor("#38309A")
+
+    private fun parsePrefs(o: JSONObject?): Prefs =
+        if (o == null) Prefs() else Prefs(o.optBoolean("mentions", true), o.optBoolean("images", true),
+            o.optBoolean("calls", true), o.optBoolean("voice", true))
+
+    private fun Prefs.with(setting: String, on: Boolean): Prefs = when (setting) {
+        "mentions" -> copy(mentions = on)
+        "images" -> copy(images = on)
+        "calls" -> copy(calls = on)
+        "voice" -> copy(voice = on)
+        else -> this
+    }
+
+    // A dark indigo card in the middle of the screen
+    private fun showCard(content: LinearLayout): Dialog {
+        content.background = roundBg(cDialog, 28)
+        content.setPadding(dp(24), dp(22), dp(24), dp(22))
+        val dlg = Dialog(this)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dlg.setContentView(content)
+        dlg.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        dlg.show()
+        dlg.window?.setLayout((resources.displayMetrics.widthPixels * 0.78f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        return dlg
+    }
+
+    // "Notifications settings" pop-up with the five switches
+    private fun showNotifSettings(chatsOn: Boolean, prefs: Prefs, onChange: (String, Boolean) -> Unit) {
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.VERTICAL
+        val title = TextView(this)
+        title.text = "Notifications settings"
+        title.textSize = 22f
+        title.typeface = fBold
+        title.setTextColor(Color.WHITE)
+        title.setPadding(0, 0, 0, dp(8))
+        card.addView(title)
+        val rows = listOf(
+            Triple("Chats", "chats", chatsOn),
+            Triple("Mentions", "mentions", prefs.mentions),
+            Triple("Images", "images", prefs.images),
+            Triple("Calls", "calls", prefs.calls),
+            Triple("Voice notes", "voice", prefs.voice)
+        )
+        for ((label, key, on) in rows) {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.setPadding(0, dp(12), 0, dp(12))
+            val t = TextView(this)
+            t.text = label
+            t.textSize = 22f
+            t.typeface = fBold
+            t.setTextColor(Color.WHITE)
+            row.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(SwitchView(this, on) { v -> onChange(key, v) }, LinearLayout.LayoutParams(dp(52), dp(26)))
+            card.addView(row)
+        }
+        showCard(card)
+    }
+
+    // "Are you sure ...?" with No (red) and Yes (blue)
+    private fun showConfirm(text: String, onYes: () -> Unit) {
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.VERTICAL
+        val t = TextView(this)
+        t.text = text
+        t.textSize = 22f
+        t.typeface = fBold
+        t.setTextColor(Color.WHITE)
+        t.gravity = Gravity.CENTER
+        t.setLineSpacing(0f, 1.15f)
+        card.addView(t)
+        val buttons = LinearLayout(this)
+        buttons.orientation = LinearLayout.HORIZONTAL
+        buttons.gravity = Gravity.CENTER
+        buttons.setPadding(0, dp(26), 0, dp(4))
+        card.addView(buttons)
+        val dlg = showCard(card)
+        fun button(label: String, fill: Int, textColor: Int, click: () -> Unit): TextView {
+            val b = TextView(this)
+            b.text = label
+            b.textSize = 20f
+            b.typeface = fBold
+            b.setTextColor(textColor)
+            b.gravity = Gravity.CENTER
+            b.background = GradientDrawable().apply {
+                setColor(fill)
+                cornerRadius = dp(30).toFloat()
+                setStroke(dp(2), Color.parseColor("#A9A9BE"))
+            }
+            b.setOnClickListener {
+                dlg.dismiss()
+                click()
+            }
+            return b
+        }
+        buttons.addView(button("No", Color.parseColor("#FF6B6B"), Color.WHITE) { }, LinearLayout.LayoutParams(0, dp(48), 1f))
+        buttons.addView(View(this), LinearLayout.LayoutParams(dp(28), 1))
+        buttons.addView(button("Yes", Color.parseColor("#38B6FF"), Color.BLACK, onYes), LinearLayout.LayoutParams(0, dp(48), 1f))
+    }
+
+    private fun showFriendNotif(f: Friend) {
+        showNotifSettings(!f.muted, f.prefs) { setting, on ->
+            friends = friends.map {
+                if (it.name != f.name) it
+                else if (setting == "chats") it.copy(muted = !on)
+                else it.copy(prefs = it.prefs.with(setting, on))
+            }
+            refreshHomeUi()
+            api("POST", "/notif", JSONObject().put("chat", f.name.lowercase()).put("setting", setting).put("on", on)) { _, _ -> }
+        }
+    }
+
+    private fun showGroupNotif(g: Group) {
+        showNotifSettings(!g.muted, g.prefs) { setting, on ->
+            groups = groups.map {
+                if (it.id != g.id) it
+                else if (setting == "chats") it.copy(muted = !on)
+                else it.copy(prefs = it.prefs.with(setting, on))
+            }
+            refreshHomeUi()
+            api("POST", "/notif", JSONObject().put("chat", "g:" + g.id).put("setting", setting).put("on", on)) { _, _ -> }
+        }
+    }
+
+    private fun confirmUnfriend(f: Friend) {
+        showConfirm("Are you sure that you want to unfriend this person?") {
+            friends = friends.filter { it.name != f.name }
+            refreshHomeUi()
+            toast("Unfriended " + f.name)
+            api("POST", "/friends/remove", JSONObject().put("username", f.name)) { _, _ -> poll() }
+        }
+    }
+
     private fun toggleMuteFriend(f: Friend) {
         val now = !f.muted
         friends = friends.map { if (it.name == f.name) it.copy(muted = now) else it }
@@ -1112,9 +1276,9 @@ class MainActivity : Activity() {
         showMenuCard(
             row, friendRow(f),
             listOf(
-                MenuEntry("Unfriend", Color.parseColor("#FF6B6B")) { soon("Unfriend") },
-                MenuEntry("Profile", Color.BLACK) { soon("Profile") },
-                MenuEntry("Notifications", Color.BLACK) { toggleMuteFriend(f) },
+                MenuEntry("Unfriend", Color.parseColor("#FF6B6B")) { confirmUnfriend(f) },
+                MenuEntry("Profile", Color.BLACK) { openProfile(f.name) },
+                MenuEntry("Notifications", Color.BLACK) { showFriendNotif(f) },
                 MenuEntry("Block", Color.parseColor("#FF0000")) { soon("Block") }
             ),
             f.name, false, 0.46f
@@ -1127,7 +1291,7 @@ class MainActivity : Activity() {
             row, groupRow(g),
             listOf(
                 MenuEntry("Leave", Color.parseColor("#FF6B6B")) { confirmLeave(g) },
-                MenuEntry("Notifications", Color.WHITE) { toggleMuteGroup(g) },
+                MenuEntry("Notifications", Color.WHITE) { showGroupNotif(g) },
                 MenuEntry("Invite", Color.WHITE) { showInvite(g) }
             ),
             null, true, 0.42f
