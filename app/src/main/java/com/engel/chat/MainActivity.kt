@@ -81,44 +81,6 @@ private class TriangleView(context: Context, private val color: Int, private val
     }
 }
 
-// A chat bubble: rounded box with a little tail on the bottom corner
-private class BubbleText(context: Context, private val fill: Int, private val mine: Boolean, private val u: Float) : TextView(context) {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-    init {
-        paint.color = fill
-        paint.style = Paint.Style.FILL
-        val tail = (8 * u).toInt()
-        setPadding((14 * u).toInt() + (if (mine) 0 else tail), (10 * u).toInt(),
-            (14 * u).toInt() + (if (mine) tail else 0), (10 * u).toInt())
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val t = 8 * u
-        val w = width.toFloat()
-        val h = height.toFloat()
-        val left = if (mine) 0f else t
-        val right = if (mine) w - t else w
-        val r = 22 * u
-        canvas.drawRoundRect(left, 0f, right, h, r, r, paint)
-        val path = Path()
-        if (mine) {
-            path.moveTo(right - 1 * u, h - 22 * u)
-            path.quadTo(right - 1 * u, h - 3 * u, w, h)
-            path.lineTo(right - 20 * u, h)
-            path.lineTo(right - 20 * u, h - 8 * u)
-        } else {
-            path.moveTo(left + 1 * u, h - 22 * u)
-            path.quadTo(left + 1 * u, h - 3 * u, 0f, h)
-            path.lineTo(left + 20 * u, h)
-            path.lineTo(left + 20 * u, h - 8 * u)
-        }
-        path.close()
-        canvas.drawPath(path, paint)
-        super.onDraw(canvas)
-    }
-}
-
 class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var prefs: android.content.SharedPreferences
@@ -1606,32 +1568,58 @@ class MainActivity : Activity() {
         override fun getItemId(position: Int) = msgs[position].id.toLong()
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
             val m = msgs[position]
+            val prev = msgs.getOrNull(position - 1)
+            val next = msgs.getOrNull(position + 1)
             val mine = m.from.equals(me, ignoreCase = true)
-            val tv = BubbleText(this@MainActivity, if (mine) cAccent else cGray, mine, resources.displayMetrics.density)
+            val sameAsPrev = prev != null && prev.from.equals(m.from, ignoreCase = true)
+            val sameAsNext = next != null && next.from.equals(m.from, ignoreCase = true)
+            val isGroup = chatWith?.startsWith("g:") == true
+
+            // round bubble; the last one in a run gets a squarer corner on its own side
+            val r = dp(18).toFloat()
+            val s = dp(4).toFloat()
+            val last = if (sameAsNext) r else s
+            val radii = if (mine) floatArrayOf(r, r, r, r, last, last, r, r)
+            else floatArrayOf(r, r, r, r, r, r, last, last)
+
+            val tv = TextView(this@MainActivity)
             tv.autoLinkMask = android.text.util.Linkify.WEB_URLS
             tv.movementMethod = android.text.method.LinkMovementMethod.getInstance()
             tv.setLinkTextColor(if (mine) Color.WHITE else cAccent)
             tv.text = m.text
-            tv.textSize = 14f
-            tv.typeface = fBold
-            tv.gravity = Gravity.CENTER
-            tv.maxWidth = (resources.displayMetrics.widthPixels * 0.46f).toInt()
-            tv.setTextColor(if (mine) Color.WHITE else Color.BLACK)
+            tv.textSize = 16f
+            tv.typeface = fReg
+            tv.setTextColor(if (mine) Color.WHITE else cText)
+            tv.maxWidth = (resources.displayMetrics.widthPixels * 0.65f).toInt()
+            tv.setPadding(dp(13), dp(8), dp(13), dp(8))
+            tv.background = GradientDrawable().apply {
+                setColor(if (mine) cAccent else Color.parseColor("#ECECF2"))
+                cornerRadii = radii
+            }
 
             val row = LinearLayout(this@MainActivity)
             row.orientation = LinearLayout.VERTICAL
             row.gravity = if (mine) Gravity.END else Gravity.START
-            row.setPadding(dp(10), dp(5), dp(10), dp(5))
-            if (!mine && chatWith?.startsWith("g:") == true) {
+            row.setPadding(dp(10), if (sameAsPrev) dp(1) else dp(7), dp(10), dp(1))
+            if (!mine && isGroup && !sameAsPrev) {
                 val n = TextView(this@MainActivity)
                 n.text = m.from
                 n.textSize = 12f
                 n.typeface = fBold
                 n.setTextColor(cSub)
-                n.setPadding(dp(14), 0, dp(6), dp(2))
+                n.setPadding(dp(12), 0, dp(6), dp(2))
                 row.addView(n)
             }
             row.addView(tv)
+            if (!sameAsNext && m.ts > 0) {
+                val t = TextView(this@MainActivity)
+                t.text = timeFmt.format(Date(m.ts * 1000))
+                t.textSize = 11f
+                t.typeface = fReg
+                t.setTextColor(cSub)
+                t.setPadding(dp(8), dp(2), dp(8), 0)
+                row.addView(t)
+            }
             return row
         }
     }
