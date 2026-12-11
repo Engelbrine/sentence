@@ -202,6 +202,10 @@ def rename_user(old, new_name):
     users[new] = users.pop(old)
     for u in users.values():
         u["friends"] = [new if f == old else f for f in u["friends"]]
+        u["muted"] = [new if f == old else f for f in u.get("muted", [])]
+        rd = u.get("read", {})
+        if old in rd:
+            rd[new] = rd.pop(old)
     for r in db["requests"]:
         if r["from"] == old:
             r["from"] = new
@@ -245,6 +249,7 @@ class Handler(BaseHTTPRequestHandler):
         if tok:
             for key, u in db["users"].items():
                 if hmac.compare_digest(u["token"], tok):
+                    u["last_seen"] = int(now())
                     return key
         raise Err(401, "Not logged in")
 
@@ -341,19 +346,47 @@ class Handler(BaseHTTPRequestHandler):
         mu = users[me]
 
         if method == "GET" and path == "/overview":
-            def last_msg(f):
-                for m in reversed(db["messages"]):
-                    if {m["from"], m["to"]} == {me, f}:
-                        return m["text"], users[m["from"]]["username"]
-                return "", ""
+            info = {}
+            read = mu.get("read", {})
+            for m in db["messages"]:
+                if me not in (m["from"], m["to"]):
+                    continue
+                f = m["to"] if m["from"] == me else m["from"]
+                d = info.setdefault(f, {"last": None, "unread": 0})
+                d["last"] = m
+                if m["to"] == me and m["id"] > read.get(f, 0):
+                    d["unread"] += 1
+
+            def friend_entry(f):
+                d = info.get(f, {"last": None, "unread": 0})
+                m = d["last"]
+                status = ""
+                if m and m["from"] == me:
+                    if users[f].get("read", {}).get(me, 0) >= m["id"]:
+                        status = "read"
+                    elif users[f].get("last_seen", 0) > m.get("ts", 0):
+                        status = "delivered"
+                    else:
+                        status = "sent"
+                return {"username": users[f]["username"],
+                        "last": m["text"] if m else "",
+                        "last_from": users[m["from"]]["username"] if m else "",
+                        "last_ts": m.get("ts", 0) if m else 0,
+                        "unread": d["unread"], "status": status,
+                        "muted": f in mu.get("muted", []),
+                        "avatar_v": users[f].get("avatar_v", 0),
+                        "_k": m["id"] if m else 0}
+            entries = sorted((friend_entry(f) for f in mu["friends"]),
+                             key=lambda e: (-e["_k"], e["username"].lower()))
+            for e in entries:
+                del e["_k"]
             sysm = db["system"]
             return {"me": mu["username"],
                     "system_id": sysm[-1]["id"] if sysm else 0,
                     "system_text": sysm[-1]["text"] if sysm else "",
                     "notes": mu.get("notes", []),
-                    "friends": [{"username": users[f]["username"], "last": last_msg(f)[0],
-                                 "last_from": last_msg(f)[1],
-                                 "avatar_v": users[f].get("avatar_v", 0)} for f in mu["friends"]],
+                    "system_ts": sysm[-1]["ts"] if sysm else 0,
+                    "friends": entries,
                     "profile": {"bio": mu.get("bio", ""), "status": mu.get("status", ""),
                                 "avatar_v": mu.get("avatar_v", 0), "name_wait": name_wait(mu), "stars": 0},
                     "requests": [users[r["from"]]["username"] for r in db["requests"] if r["to"] == me]}
@@ -405,6 +438,21 @@ class Handler(BaseHTTPRequestHandler):
             db["users"][new.lower()]["name_changed"] = int(now())
             save()
             return {"username": new}
+
+        if method == "POST" and path == "/mute":
+            chat = str(body.get("chat", "")).strip().lower()
+            if chat.startswith("g:"):
+                g = db["groups"].get(chat[2:])
+                if not g or me not in g["members"]:
+                    raise Err(404, "No such chat")
+            elif chat not in mu["friends"]:
+                raise Err(404, "No such chat")
+            lst = [x for x in mu.get("muted", []) if x != chat]
+            if body.get("muted"):
+                lst.append(chat)
+            mu["muted"] = lst
+            save()
+            return {"ok": True}
 
         if method == "GET" and path == "/users/profile":
             key = q.get("user", [""])[0].strip().lower()
@@ -514,7 +562,8 @@ class Handler(BaseHTTPRequestHandler):
             db["next_id"] += 1
             del db["messages"][:-5000]
             save()
-            push([t], {"type": "chat", "title": mu["username"], "body": text, "from": mu["username"]})
+            if me not in users[t].get("muted", []):
+                push([t], {"type": "chat", "title": mu["username"], "body": text, "from": mu["username"]})
             return {"ok": True}
 
         if method == "GET" and path == "/messages":
@@ -522,10 +571,15 @@ class Handler(BaseHTTPRequestHandler):
             since = int(q.get("since", ["0"])[0])
             if t not in mu["friends"]:
                 raise Err(403, "You're not friends with that user")
+            conv = [m for m in db["messages"] if {m["from"], m["to"]} == {me, t}]
+            if conv:
+                rd = mu.setdefault("read", {})
+                if rd.get(t, 0) < conv[-1]["id"]:
+                    rd[t] = conv[-1]["id"]
+                    save()
             return {"messages": [
                 {"id": m["id"], "from": users[m["from"]]["username"], "text": m["text"], "ts": m.get("ts", 0)}
-                for m in db["messages"]
-                if m["id"] > since and {m["from"], m["to"]} == {me, t}]}
+                for m in conv if m["id"] > since]}
 
         if method == "POST" and path == "/fcm/register":
             tok = str(body.get("token", "")).strip()
@@ -590,8 +644,13 @@ class Handler(BaseHTTPRequestHandler):
                     if str(m["group"]) == gid:
                         last = m
                         break
+                unread = sum(1 for m in db["gmessages"]
+                             if str(m["group"]) == gid and m["from"] != me
+                             and m["id"] > g.get("read", {}).get(me, 0))
                 out.append({"id": g["id"], "name": g["name"], "count": len(g["members"]),
                             "members": [users[k]["username"] for k in g["members"]],
+                            "unread": unread, "last_ts": last.get("ts", 0) if last else 0,
+                            "muted": ("g:" + gid) in mu.get("muted", []),
                             "last": last["text"] if last else "",
                             "last_from": users[last["from"]]["username"] if last else "",
                             "_k": last["id"] if last else 0})
@@ -603,9 +662,15 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and path == "/groups/messages":
             gid, g = my_group(q.get("group", [""])[0])
             since = int(q.get("since", ["0"])[0])
+            gconv = [m for m in db["gmessages"] if str(m["group"]) == gid]
+            if gconv:
+                rd = g.setdefault("read", {})
+                if rd.get(me, 0) < gconv[-1]["id"]:
+                    rd[me] = gconv[-1]["id"]
+                    save()
             return {"messages": [
                 {"id": m["id"], "from": users[m["from"]]["username"], "text": m["text"], "ts": m.get("ts", 0)}
-                for m in db["gmessages"] if str(m["group"]) == gid and m["id"] > since]}
+                for m in gconv if m["id"] > since]}
 
         if method == "POST" and path == "/groups/send":
             gid, g = my_group(body.get("group"))
@@ -617,7 +682,7 @@ class Handler(BaseHTTPRequestHandler):
             db["next_gmsg"] += 1
             del db["gmessages"][:-10000]
             save()
-            push([m for m in g["members"] if m != me],
+            push([m for m in g["members"] if m != me and ("g:" + gid) not in users[m].get("muted", [])],
                  {"type": "group", "title": g["name"], "body": mu["username"] + ": " + text,
                   "group_id": gid, "group_name": g["name"]})
             return {"ok": True}
@@ -645,6 +710,8 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/groups/leave":
             gid, g = my_group(body.get("group"))
             g["members"].remove(me)
+            g.get("read", {}).pop(me, None)
+            mu["muted"] = [x for x in mu.get("muted", []) if x != "g:" + gid]
             if not g["members"]:
                 del db["groups"][gid]
                 db["gmessages"] = [m for m in db["gmessages"] if str(m["group"]) != gid]
