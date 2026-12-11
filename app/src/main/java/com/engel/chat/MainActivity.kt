@@ -1590,7 +1590,7 @@ class MainActivity : Activity() {
             tv.textSize = 16f
             tv.typeface = fReg
             tv.setTextColor(if (mine) Color.WHITE else cText)
-            tv.maxWidth = (resources.displayMetrics.widthPixels * 0.65f).toInt()
+            tv.maxWidth = (resources.displayMetrics.widthPixels * 0.5f).toInt()
             tv.setPadding(dp(13), dp(8), dp(13), dp(8))
             tv.background = GradientDrawable().apply {
                 setColor(if (mine) cAccent else Color.parseColor("#ECECF2"))
@@ -1608,9 +1608,9 @@ class MainActivity : Activity() {
                 n.typeface = fBold
                 n.setTextColor(cSub)
                 n.setPadding(dp(12), 0, dp(6), dp(2))
-                row.addView(n)
+                row.addView(n, LinearLayout.LayoutParams(-2, -2))
             }
-            row.addView(tv)
+            row.addView(tv, LinearLayout.LayoutParams(-2, -2))
             if (!sameAsNext && m.ts > 0) {
                 val t = TextView(this@MainActivity)
                 t.text = timeFmt.format(Date(m.ts * 1000))
@@ -1618,7 +1618,7 @@ class MainActivity : Activity() {
                 t.typeface = fReg
                 t.setTextColor(cSub)
                 t.setPadding(dp(8), dp(2), dp(8), 0)
-                row.addView(t)
+                row.addView(t, LinearLayout.LayoutParams(-2, -2))
             }
             return row
         }
