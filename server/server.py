@@ -209,6 +209,8 @@ def rename_user(old, new_name):
         nt = u.get("notif", {})
         if old in nt:
             nt[new] = nt.pop(old)
+        for lst in ("archived", "ignored"):
+            u[lst] = [new if k == old else k for k in u.get(lst, [])]
     for r in db["requests"]:
         if r["from"] == old:
             r["from"] = new
@@ -236,6 +238,20 @@ def notif_for(u, key):
     """Per-chat notification switches for user u (all on unless changed)."""
     d = u.get("notif", {}).get(key, {})
     return {k: d.get(k, True) for k in ("mentions", "images", "calls", "voice")}
+
+
+def box_of(u, key):
+    """Where a chat lives for user u: '' (main list), 'archived' or 'ignored'."""
+    if key in u.get("archived", []):
+        return "archived"
+    if key in u.get("ignored", []):
+        return "ignored"
+    return ""
+
+
+def quiet(u, key):
+    """True if u should get no push notifications from this chat."""
+    return key in u.get("muted", []) or box_of(u, key) != ""
 
 
 class Err(Exception):
@@ -384,6 +400,7 @@ class Handler(BaseHTTPRequestHandler):
                         "unread": d["unread"], "status": status,
                         "muted": f in mu.get("muted", []),
                         "notif": notif_for(mu, f),
+                        "box": box_of(mu, f),
                         "avatar_v": users[f].get("avatar_v", 0),
                         "_k": m["id"] if m else 0}
             entries = sorted((friend_entry(f) for f in mu["friends"]),
@@ -449,6 +466,28 @@ class Handler(BaseHTTPRequestHandler):
             save()
             return {"username": new}
 
+        if method == "POST" and path == "/archive":
+            chat = str(body.get("chat", "")).strip().lower()
+            kind = str(body.get("kind", ""))
+            if chat.startswith("g:"):
+                g = db["groups"].get(chat[2:])
+                if not g or me not in g["members"]:
+                    raise Err(404, "No such chat")
+            elif chat not in mu["friends"]:
+                raise Err(404, "No such chat")
+            if kind not in ("archive", "ignore", "none"):
+                raise Err(400, "Unknown option")
+            if kind == "ignore" and chat.startswith("g:"):
+                raise Err(400, "Groups can only be archived")
+            for lst in ("archived", "ignored"):
+                mu[lst] = [x for x in mu.get(lst, []) if x != chat]
+            if kind == "archive":
+                mu["archived"].append(chat)
+            elif kind == "ignore":
+                mu["ignored"].append(chat)
+            save()
+            return {"ok": True}
+
         if method == "POST" and path == "/notif":
             chat = str(body.get("chat", "")).strip().lower()
             setting = str(body.get("setting", ""))
@@ -480,6 +519,9 @@ class Handler(BaseHTTPRequestHandler):
             db["requests"] = [r for r in db["requests"] if {r["from"], r["to"]} != {me, t}]
             mu["muted"] = [x for x in mu.get("muted", []) if x != t]
             users[t]["muted"] = [x for x in users[t].get("muted", []) if x != me]
+            for lst in ("archived", "ignored"):
+                mu[lst] = [x for x in mu.get(lst, []) if x != t]
+                users[t][lst] = [x for x in users[t].get(lst, []) if x != me]
             save()
             return {"ok": True}
 
@@ -599,6 +641,8 @@ class Handler(BaseHTTPRequestHandler):
             text = str(body.get("text", "")).strip()[:1000]
             if t not in mu["friends"]:
                 raise Err(403, "You're not friends with that user")
+            if box_of(mu, t):
+                raise Err(403, "Remove this chat from Archives or Ignored chats to send messages")
             if not text:
                 raise Err(400, "Empty message")
             db["messages"].append({"id": db["next_id"], "from": me, "to": t, "text": text,
@@ -606,7 +650,7 @@ class Handler(BaseHTTPRequestHandler):
             db["next_id"] += 1
             del db["messages"][:-5000]
             save()
-            if me not in users[t].get("muted", []):
+            if not quiet(users[t], me):
                 push([t], {"type": "chat", "title": mu["username"], "body": text, "from": mu["username"]})
             return {"ok": True}
 
@@ -696,6 +740,7 @@ class Handler(BaseHTTPRequestHandler):
                             "unread": unread, "last_ts": last.get("ts", 0) if last else 0,
                             "muted": ("g:" + gid) in mu.get("muted", []),
                             "notif": notif_for(mu, "g:" + gid),
+                            "box": box_of(mu, "g:" + gid),
                             "last": last["text"] if last else "",
                             "last_from": users[last["from"]]["username"] if last else "",
                             "_k": last["id"] if last else 0})
@@ -719,6 +764,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if method == "POST" and path == "/groups/send":
             gid, g = my_group(body.get("group"))
+            if box_of(mu, "g:" + gid):
+                raise Err(403, "Remove this group from Archives to send messages")
             text = str(body.get("text", "")).strip()[:1000]
             if not text:
                 raise Err(400, "Empty message")
@@ -727,7 +774,7 @@ class Handler(BaseHTTPRequestHandler):
             db["next_gmsg"] += 1
             del db["gmessages"][:-10000]
             save()
-            push([m for m in g["members"] if m != me and ("g:" + gid) not in users[m].get("muted", [])],
+            push([m for m in g["members"] if m != me and not quiet(users[m], "g:" + gid)],
                  {"type": "group", "title": g["name"], "body": mu["username"] + ": " + text,
                   "group_id": gid, "group_name": g["name"]})
             return {"ok": True}
@@ -758,6 +805,7 @@ class Handler(BaseHTTPRequestHandler):
             g.get("read", {}).pop(me, None)
             mu["muted"] = [x for x in mu.get("muted", []) if x != "g:" + gid]
             mu.get("notif", {}).pop("g:" + gid, None)
+            mu["archived"] = [x for x in mu.get("archived", []) if x != "g:" + gid]
             if not g["members"]:
                 del db["groups"][gid]
                 db["gmessages"] = [m for m in db["gmessages"] if str(m["group"]) != gid]
