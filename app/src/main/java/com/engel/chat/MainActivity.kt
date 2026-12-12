@@ -1444,7 +1444,7 @@ class MainActivity : Activity() {
             }
             card.addView(t)
         }
-        overlay.addView(card, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+        overlay.addView(card, FrameLayout.LayoutParams(dp(190), -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
             bottomMargin = dp(80)
         })
         overlay.addView(TriangleView(this, cAccent, true), FrameLayout.LayoutParams(dp(30), dp(18), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
