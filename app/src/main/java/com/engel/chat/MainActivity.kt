@@ -55,12 +55,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+data class BoxItem(val key: String, val title: String, val last: String, val lastFrom: String, val isGroup: Boolean)
 data class Prefs(val mentions: Boolean = true, val images: Boolean = true, val calls: Boolean = true, val voice: Boolean = true)
 data class Friend(val name: String, val last: String, val lastFrom: String, val avatarV: Int = 0,
-                  val unread: Int = 0, val lastTs: Long = 0, val status: String = "", val muted: Boolean = false, val prefs: Prefs = Prefs())
+                  val unread: Int = 0, val lastTs: Long = 0, val status: String = "", val muted: Boolean = false, val prefs: Prefs = Prefs(), val box: String = "")
 data class Msg(val id: Int, val from: String, val text: String, val ts: Long)
 data class Group(val id: Int, val name: String, val count: Int, val last: String, val lastFrom: String, val members: List<String> = listOf(),
-                 val unread: Int = 0, val lastTs: Long = 0, val muted: Boolean = false, val prefs: Prefs = Prefs())
+                 val unread: Int = 0, val lastTs: Long = 0, val muted: Boolean = false, val prefs: Prefs = Prefs(), val box: String = "")
 data class Found(val name: String, val status: String, val avatarV: Int = 0)
 data class Note(val kind: String, val text: String, val who: String = "", val groupId: Int = 0, val groupName: String = "", val id: Int = 0, val ts: Long = 0)
 data class MenuEntry(val label: String, val color: Int, val action: () -> Unit)
@@ -142,6 +143,14 @@ class MainActivity : Activity() {
     private lateinit var noteAdapter: NoteAdapter
     private lateinit var searchBtn: ImageButton
     private lateinit var moreBtn: ImageButton
+    private var visibleFriends = listOf<Friend>()
+    private var visibleGroups = listOf<Group>()
+    private lateinit var boxView: FrameLayout
+    private lateinit var boxTitle: TextView
+    private lateinit var boxAdapter: BoxAdapter
+    private lateinit var boxEmpty: TextView
+    private var boxKind = "archived"
+    private var boxItems = listOf<BoxItem>()
     private lateinit var gradBg: GradientDrawable
     private lateinit var whiteBg: GradientDrawable
     private val cPreview = Color.parseColor("#A9A9BE")
@@ -375,13 +384,16 @@ class MainActivity : Activity() {
         buildChat()
         buildSearch()
         buildOther()
+        buildBox()
         root.addView(homeView, FrameLayout.LayoutParams(-1, -1))
+        root.addView(boxView, FrameLayout.LayoutParams(-1, -1))
         root.addView(chatView, FrameLayout.LayoutParams(-1, -1))
         root.addView(searchView, FrameLayout.LayoutParams(-1, -1))
         root.addView(otherView, FrameLayout.LayoutParams(-1, -1))
         chatView.visibility = View.GONE
         searchView.visibility = View.GONE
         otherView.visibility = View.GONE
+        boxView.visibility = View.GONE
         refreshHomeUi()
         refreshServer(force = true)
         ready = true
@@ -554,7 +566,7 @@ class MainActivity : Activity() {
                             avatarVers[item.getString("username").lowercase()] = av
                             Friend(item.getString("username"), item.optString("last", ""), item.optString("last_from", ""), av,
                                 item.optInt("unread", 0), item.optLong("last_ts", 0), item.optString("status", ""),
-                                item.optBoolean("muted", false), parsePrefs(item.optJSONObject("notif")))
+                                item.optBoolean("muted", false), parsePrefs(item.optJSONObject("notif")), item.optString("box", ""))
                         } else {
                             Friend(item.toString(), "", "")
                         }
@@ -589,7 +601,7 @@ class MainActivity : Activity() {
                                 o.optString("last", ""), o.optString("last_from", ""),
                                 o.optJSONArray("members")?.strings() ?: listOf(),
                                 o.optInt("unread", 0), o.optLong("last_ts", 0), o.optBoolean("muted", false),
-                                parsePrefs(o.optJSONObject("notif")))
+                                parsePrefs(o.optJSONObject("notif")), o.optString("box", ""))
                         }
                         refreshHomeUi()
                     }
@@ -766,21 +778,19 @@ class MainActivity : Activity() {
     private fun groupRow(g: Group) = buildRow(g.name, g.last, g.lastFrom, g.count.toString() + "P", true, g.lastTs, g.unread, g.muted, "")
 
     private inner class FriendAdapter : BaseAdapter() {
-        override fun getCount() = friends.size
-        override fun getItem(position: Int): Any = friends[position]
+        override fun getCount() = visibleFriends.size
+        override fun getItem(position: Int): Any = visibleFriends[position]
         override fun getItemId(position: Int) = position.toLong()
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            return friendRow(friends[position])
-        }
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View =
+            friendRow(visibleFriends[position])
     }
 
     private inner class GroupAdapter : BaseAdapter() {
-        override fun getCount() = groups.size
-        override fun getItem(position: Int): Any = groups[position]
-        override fun getItemId(position: Int) = groups[position].id.toLong()
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            return groupRow(groups[position])
-        }
+        override fun getCount() = visibleGroups.size
+        override fun getItem(position: Int): Any = visibleGroups[position]
+        override fun getItemId(position: Int) = visibleGroups[position].id.toLong()
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View =
+            groupRow(visibleGroups[position])
     }
 
     private fun setTab(t: Int) {
@@ -1021,16 +1031,16 @@ class MainActivity : Activity() {
         friendList.setPadding(0, dp(6), 0, dp(10))
         friendList.setOnItemClickListener { _, _, pos, _ ->
             when (tab) {
-                0 -> friends.getOrNull(pos)?.let { openChat(it.name) }
-                1 -> groups.getOrNull(pos)?.let { openGroup(it) }
+                0 -> visibleFriends.getOrNull(pos)?.let { openChat(it.name) }
+                1 -> visibleGroups.getOrNull(pos)?.let { openGroup(it) }
                 else -> notes.getOrNull(pos)?.let { openNote(it) }
             }
         }
         friendList.setOnItemLongClickListener { _, view, pos, _ ->
             if (tab == 0) {
-                if (pos < friends.size) showFriendMenu(pos, view)
+                if (pos < visibleFriends.size) showFriendMenu(pos, view)
             } else if (tab == 1) {
-                if (pos < groups.size) showGroupMenu(pos, view)
+                if (pos < visibleGroups.size) showGroupMenu(pos, view)
             }
             true
         }
@@ -1091,6 +1101,8 @@ class MainActivity : Activity() {
 
     private fun refreshHomeUi() {
         val loggedIn = token.isNotEmpty()
+        visibleFriends = friends.filter { it.box.isEmpty() }
+        visibleGroups = groups.filter { it.box.isEmpty() }
         rebuildNotes()
         if (tab == 2) markSeen()
         val unread = requests.size + groupNotes.count { it.id > seenNote } + (if (sysId > seenSys) 1 else 0)
@@ -1100,10 +1112,11 @@ class MainActivity : Activity() {
         groupAdapter.notifyDataSetChanged()
         noteAdapter.notifyDataSetChanged()
         if (tab == 3) renderProfile()
+        if (boxView.visibility == View.VISIBLE) rebuildBox()
         emptyText.text = when {
             !loggedIn -> "Welcome!\nTap + to create an account"
-            tab == 0 && friends.isEmpty() -> "No chats yet\nTap the magnifier to find people"
-            tab == 1 && groups.isEmpty() -> "No groups yet\nTap + to create one"
+            tab == 0 && visibleFriends.isEmpty() -> "No chats yet\nTap the magnifier to find people"
+            tab == 1 && visibleGroups.isEmpty() -> "No groups yet\nTap + to create one"
             tab == 2 && notes.isEmpty() -> "Nothing new"
             else -> ""
         }
@@ -1260,6 +1273,23 @@ class MainActivity : Activity() {
         }
     }
 
+    // kind: "archive", "ignore" or "none" (back to the main list)
+    private fun moveFriend(f: Friend, kind: String) {
+        val box = when (kind) { "archive" -> "archived"; "ignore" -> "ignored"; else -> "" }
+        friends = friends.map { if (it.name == f.name) it.copy(box = box) else it }
+        refreshHomeUi()
+        toast(when (kind) { "archive" -> "Chat archived"; "ignore" -> "Chat ignored"; else -> "Moved back to your chats" })
+        api("POST", "/archive", JSONObject().put("chat", f.name.lowercase()).put("kind", kind)) { _, _ -> poll() }
+    }
+
+    private fun moveGroup(g: Group, kind: String) {
+        val box = if (kind == "archive") "archived" else ""
+        groups = groups.map { if (it.id == g.id) it.copy(box = box) else it }
+        refreshHomeUi()
+        toast(if (kind == "archive") "Group archived" else "Moved back to your groups")
+        api("POST", "/archive", JSONObject().put("chat", "g:" + g.id).put("kind", kind)) { _, _ -> poll() }
+    }
+
     private fun toggleMuteFriend(f: Friend) {
         val now = !f.muted
         friends = friends.map { if (it.name == f.name) it.copy(muted = now) else it }
@@ -1277,13 +1307,15 @@ class MainActivity : Activity() {
     }
 
     private fun showFriendMenu(pos: Int, row: View) {
-        val f = friends[pos]
+        val f = visibleFriends[pos]
         showMenuCard(
             row, friendRow(f),
             listOf(
                 MenuEntry("Unfriend", Color.parseColor("#FF6B6B")) { confirmUnfriend(f) },
                 MenuEntry("Profile", Color.BLACK) { openProfile(f.name) },
                 MenuEntry("Notifications", Color.BLACK) { showFriendNotif(f) },
+                MenuEntry("Ignore", Color.BLACK) { moveFriend(f, "ignore") },
+                MenuEntry("Archive", Color.BLACK) { moveFriend(f, "archive") },
                 MenuEntry("Block", Color.parseColor("#FF0000")) { soon("Block") }
             ),
             f.name, false, 0.46f
@@ -1291,13 +1323,14 @@ class MainActivity : Activity() {
     }
 
     private fun showGroupMenu(pos: Int, row: View) {
-        val g = groups[pos]
+        val g = visibleGroups[pos]
         showMenuCard(
             row, groupRow(g),
             listOf(
                 MenuEntry("Leave", Color.parseColor("#FF6B6B")) { confirmLeave(g) },
                 MenuEntry("Notifications", Color.WHITE) { showGroupNotif(g) },
-                MenuEntry("Invite", Color.WHITE) { showInvite(g) }
+                MenuEntry("Invite", Color.WHITE) { showInvite(g) },
+                MenuEntry("Archive", Color.WHITE) { moveGroup(g, "archive") }
             ),
             null, true, 0.42f
         )
@@ -1404,7 +1437,7 @@ class MainActivity : Activity() {
     // ---------- the "Add" popup above the + button (Groups tab) ----------
 
     private fun dismissAdd() {
-        addOverlay?.let { homeView.removeView(it) }
+        addOverlay?.let { (it.parent as? ViewGroup)?.removeView(it) }
         addOverlay = null
     }
 
@@ -1675,8 +1708,8 @@ class MainActivity : Activity() {
         } else {
             val filter = MenuEntry("Filter", cDialog) { soon("Filter") }
             val logout = MenuEntry("Log out", Color.parseColor("#FF3B30")) { askLogout() }
-            val archives = MenuEntry("Archives", cDialog) { soon("Archives") }
-            val ignored = MenuEntry("Ignored chats", cDialog) { soon("Ignored chats") }
+            val archives = MenuEntry("Archives", cDialog) { openBox(if (tab == 1) "garchived" else "archived") }
+            val ignored = MenuEntry("Ignored chats", cDialog) { openBox("ignored") }
             val stars = MenuEntry("Stars balance", cDialog) { soon("Stars balance") }
             val settings = MenuEntry("Settings", cDialog) { showSettings() }
             when (tab) {
@@ -1686,6 +1719,10 @@ class MainActivity : Activity() {
                 else -> items.addAll(listOf(logout, settings, stars))
             }
         }
+        showDropdown(items, homeView)
+    }
+
+    private fun showDropdown(items: List<MenuEntry>, host: FrameLayout) {
         val overlay = FrameLayout(this)
         overlay.isClickable = true
         overlay.setOnClickListener { dismissAdd() }
@@ -1715,7 +1752,7 @@ class MainActivity : Activity() {
             topMargin = dp(10)
             rightMargin = dp(10)
         })
-        homeView.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        host.addView(overlay, FrameLayout.LayoutParams(-1, -1))
         addOverlay = overlay
     }
 
@@ -1771,6 +1808,7 @@ class MainActivity : Activity() {
         dismissMenu()
         dismissAdd()
         otherView.visibility = View.GONE
+        boxView.visibility = View.GONE
         if (searchView.visibility == View.VISIBLE) closeSearch()
         closeChat()
         refreshHomeUi()
@@ -2433,6 +2471,202 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------- Archived chats / Ignored chats / Archived groups ----------
+
+    private inner class BoxAdapter : BaseAdapter() {
+        override fun getCount() = boxItems.size
+        override fun getItem(position: Int): Any = boxItems[position]
+        override fun getItemId(position: Int) = position.toLong()
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View =
+            buildBoxRow(boxItems[position])
+    }
+
+    private fun buildBoxRow(b: BoxItem): FrameLayout {
+        val name = TextView(this)
+        name.text = b.title
+        name.textSize = 22f
+        name.typeface = fBold
+        name.setTextColor(Color.WHITE)
+        name.maxLines = 1
+        name.ellipsize = TextUtils.TruncateAt.END
+        val preview = when {
+            b.last.isEmpty() -> "No messages yet"
+            b.lastFrom.isEmpty() -> b.last
+            b.lastFrom.equals(me, ignoreCase = true) -> "You: " + b.last
+            else -> b.lastFrom + ": " + b.last
+        }
+        val prev = TextView(this)
+        prev.text = preview.replace("\n", " ")
+        prev.textSize = 15f
+        prev.typeface = fBold
+        prev.setTextColor(Color.WHITE)
+        prev.maxLines = 1
+        prev.ellipsize = TextUtils.TruncateAt.END
+        prev.setPadding(0, dp(3), 0, 0)
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.addView(name)
+        col.addView(prev)
+
+        // the big yellow button puts the chat back in the main list
+        val back = ImageView(this)
+        back.setImageResource(R.drawable.ic_restore)
+        back.scaleType = ImageView.ScaleType.FIT_CENTER
+        val pad = dp(11)
+        back.setPadding(pad, pad, pad, pad)
+        back.background = circleBg(cYellow)
+        back.setOnClickListener { restoreFromBox(b) }
+
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.HORIZONTAL
+        card.gravity = Gravity.CENTER_VERTICAL
+        card.minimumHeight = dp(78)
+        card.setPadding(dp(16), dp(12), dp(16), dp(12))
+        card.addView(if (b.isGroup) defaultAvatar(52) else avatarLink(b.title, 52))
+        card.addView(col, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(14), 0, dp(8), 0) })
+        card.addView(back, LinearLayout.LayoutParams(dp(50), dp(50)))
+        val outer = FrameLayout(this)
+        outer.addView(card, FrameLayout.LayoutParams(-1, -2))
+        return outer
+    }
+
+    private fun restoreFromBox(b: BoxItem) {
+        if (b.isGroup) groups.firstOrNull { "g:" + it.id == b.key }?.let { moveGroup(it, "none") }
+        else friends.firstOrNull { it.name == b.key }?.let { moveFriend(it, "none") }
+    }
+
+    private fun buildBox() {
+        boxView = FrameLayout(this)
+        boxView.isClickable = true
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+
+        val back = ImageButton(this)
+        back.setImageResource(R.drawable.ic_chevron)
+        back.scaleType = ImageView.ScaleType.CENTER
+        back.background = null
+        back.setOnClickListener { closeBox() }
+        boxTitle = TextView(this)
+        boxTitle.textSize = 24f
+        boxTitle.typeface = fBold
+        boxTitle.setTextColor(Color.BLACK)
+        boxTitle.gravity = Gravity.CENTER
+        boxTitle.maxLines = 1
+        val more = ImageButton(this)
+        more.setImageResource(R.drawable.ic_more_round)
+        more.scaleType = ImageView.ScaleType.CENTER
+        more.background = null
+        more.setOnClickListener { showBoxMenu() }
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.gravity = Gravity.CENTER_VERTICAL
+        bar.setBackgroundColor(cGray)
+        bar.setPadding(dp(4), dp(6), dp(4), dp(6))
+        bar.addView(back, LinearLayout.LayoutParams(dp(48), dp(48)))
+        bar.addView(boxTitle, LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(more, LinearLayout.LayoutParams(dp(48), dp(48)))
+        col.addView(bar)
+
+        boxAdapter = BoxAdapter()
+        val list = ListView(this)
+        list.adapter = boxAdapter
+        list.divider = null
+        list.setSelector(android.R.color.transparent)
+        list.clipToPadding = false
+        list.setPadding(0, dp(6), 0, dp(10))
+        list.setOnItemClickListener { _, _, pos, _ -> boxItems.getOrNull(pos)?.let { openBoxItem(it) } }
+        boxEmpty = TextView(this)
+        boxEmpty.gravity = Gravity.CENTER
+        boxEmpty.textSize = 16f
+        boxEmpty.typeface = fSemi
+        boxEmpty.setTextColor(Color.parseColor("#C9C9E8"))
+        val body = FrameLayout(this)
+        body.background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+            intArrayOf(Color.parseColor("#3631AD"), Color.parseColor("#1F1A78"), Color.parseColor("#150F55")))
+        body.addView(list, FrameLayout.LayoutParams(-1, -1))
+        body.addView(boxEmpty, FrameLayout.LayoutParams(-1, -1))
+        col.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        val bottom = View(this)
+        bottom.setBackgroundColor(cGray)
+        col.addView(bottom, LinearLayout.LayoutParams(-1, dp(64)))
+        boxView.addView(col, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun rebuildBox() {
+        boxItems = if (boxKind == "garchived") {
+            groups.filter { it.box == "archived" }.map { BoxItem("g:" + it.id, it.name, it.last, it.lastFrom, true) }
+        } else {
+            friends.filter { it.box == boxKind }.map { BoxItem(it.name, it.name, it.last, it.lastFrom, false) }
+        }
+        boxAdapter.notifyDataSetChanged()
+        boxEmpty.text = if (boxItems.isEmpty()) "Nothing here" else ""
+    }
+
+    private fun openBox(kind: String) {
+        dismissMenu()
+        dismissAdd()
+        boxKind = kind
+        boxTitle.text = when (kind) { "ignored" -> "Ignored chats"; "garchived" -> "Archived groups"; else -> "Archived chats" }
+        rebuildBox()
+        boxView.visibility = View.VISIBLE
+        setBars(cGray, cGray)
+    }
+
+    private fun closeBox() {
+        dismissAdd()
+        boxView.visibility = View.GONE
+        poll()
+    }
+
+    // You can read these chats, but not write in them until they are back in the main list
+    private fun openBoxItem(b: BoxItem) {
+        if (b.isGroup) groups.firstOrNull { "g:" + it.id == b.key }?.let { openGroup(it) }
+        else openChat(b.key)
+    }
+
+    private fun showBoxMenu() {
+        val red = Color.parseColor("#FF3B30")
+        val items = ArrayList<MenuEntry>()
+        items.add(MenuEntry("Filter", cDialog) { soon("Filter") })
+        if (boxKind == "garchived") {
+            items.add(MenuEntry("Leave all", red) { confirmAll(true) })
+        } else {
+            items.add(MenuEntry("Unfriend all", red) { confirmAll(false) })
+            items.add(MenuEntry("Block all", cDialog) { soon("Block all") })
+        }
+        showDropdown(items, boxView)
+    }
+
+    private fun confirmAll(groupsMode: Boolean) {
+        showConfirm(
+            if (groupsMode) "Are you sure that you want to leave all these groups?"
+            else "Are you sure that you want to unfriend everyone in this list?"
+        ) {
+            if (groupsMode) {
+                val list = groups.filter { it.box == "archived" }
+                groups = groups.filter { it.box != "archived" }
+                refreshHomeUi()
+                toast("Left " + list.size + " groups")
+                var left = list.size
+                for (g in list) api("POST", "/groups/leave", JSONObject().put("group", g.id)) { _, _ ->
+                    left--
+                    if (left == 0) poll()
+                }
+            } else {
+                val list = friends.filter { it.box == boxKind }
+                friends = friends.filter { it.box != boxKind }
+                refreshHomeUi()
+                toast("Unfriended " + list.size + " people")
+                var left = list.size
+                for (f in list) api("POST", "/friends/remove", JSONObject().put("username", f.name)) { _, _ ->
+                    left--
+                    if (left == 0) poll()
+                }
+            }
+        }
+    }
+
     // ---------- search screen ----------
 
     private inner class SearchAdapter : BaseAdapter() {
@@ -2746,8 +2980,19 @@ class MainActivity : Activity() {
         chatTitle.text = title
         chatAvatarHolder.removeAllViews()
         setChatAvatar(key, title)
-        chatBottom.visibility = if (key == "sys") View.GONE else View.VISIBLE
-        chatReadOnly.visibility = if (key == "sys") View.VISIBLE else View.GONE
+        val box = when {
+            key == "sys" -> ""
+            key.startsWith("g:") -> groups.firstOrNull { "g:" + it.id == key }?.box ?: ""
+            else -> friends.firstOrNull { it.name.equals(key, ignoreCase = true) }?.box ?: ""
+        }
+        val readOnly = key == "sys" || box.isNotEmpty()
+        chatBottom.visibility = if (readOnly) View.GONE else View.VISIBLE
+        chatReadOnly.visibility = if (readOnly) View.VISIBLE else View.GONE
+        chatReadOnly.text = when {
+            key == "sys" -> "Only System can post here"
+            box == "ignored" -> "Remove this chat from Ignored chats to send messages"
+            else -> "Remove this chat from Archives to send messages"
+        }
         homeView.visibility = View.GONE
         chatView.visibility = View.VISIBLE
         setBars(cGray, Color.WHITE)
@@ -2772,6 +3017,7 @@ class MainActivity : Activity() {
             addOverlay != null -> dismissAdd()
             searchView.visibility == View.VISIBLE -> closeSearch()
             chatWith != null -> closeChat()
+            boxView.visibility == View.VISIBLE -> closeBox()
             else -> super.onBackPressed()
         }
     }
