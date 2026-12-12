@@ -784,6 +784,11 @@ class MainActivity : Activity() {
     }
 
     private fun setTab(t: Int) {
+        if (t == 3 && token.isEmpty()) {
+            toast("Log in to see your profile")
+            showLogin()
+            return
+        }
         dismissMenu()
         dismissAdd()
         tab = t
@@ -1660,20 +1665,67 @@ class MainActivity : Activity() {
         dlg.show()
     }
 
-    // The three-dot menu
+    // The ••• menu: a gray card with a dashed border under the button. The options depend on the panel.
     private fun showMenu() {
-        val items = ArrayList<String>()
-        if (token.isNotEmpty() && tab == 2) items.add("Clear notifications")
-        if (token.isNotEmpty()) items.add("Log out")
-        items.add("Server address")
-        AlertDialog.Builder(this)
-            .setItems(items.toTypedArray()) { _, i ->
-                when (items[i]) {
-                    "Clear notifications" -> clearNotes()
-                    "Log out" -> logout()
-                    else -> showServerDialog()
-                }
+        dismissAdd()
+        val items = ArrayList<MenuEntry>()
+        if (token.isEmpty()) {
+            items.add(MenuEntry("Log in", cDialog) { showLogin() })
+            items.add(MenuEntry("Settings", cDialog) { showSettings() })
+        } else {
+            val filter = MenuEntry("Filter", cDialog) { soon("Filter") }
+            val logout = MenuEntry("Log out", Color.parseColor("#FF3B30")) { askLogout() }
+            val archives = MenuEntry("Archives", cDialog) { soon("Archives") }
+            val ignored = MenuEntry("Ignored chats", cDialog) { soon("Ignored chats") }
+            val stars = MenuEntry("Stars balance", cDialog) { soon("Stars balance") }
+            val settings = MenuEntry("Settings", cDialog) { showSettings() }
+            when (tab) {
+                0 -> items.addAll(listOf(filter, logout, archives, ignored, stars))
+                1 -> items.addAll(listOf(filter, logout, archives, stars))
+                2 -> items.addAll(listOf(filter, logout, stars))
+                else -> items.addAll(listOf(logout, settings, stars))
             }
+        }
+        val overlay = FrameLayout(this)
+        overlay.isClickable = true
+        overlay.setOnClickListener { dismissAdd() }
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.VERTICAL
+        card.minimumWidth = dp(150)
+        card.setPadding(dp(14), dp(8), dp(14), dp(8))
+        card.background = GradientDrawable().apply {
+            setColor(cDark)
+            cornerRadius = dp(24).toFloat()
+            setStroke(dp(2), cDialog, dp(6).toFloat(), dp(4).toFloat())
+        }
+        for (e in items) {
+            val t = TextView(this)
+            t.text = e.label
+            t.textSize = 16f
+            t.typeface = fBold
+            t.setTextColor(e.color)
+            t.setPadding(0, dp(9), 0, dp(9))
+            t.setOnClickListener {
+                dismissAdd()
+                e.action()
+            }
+            card.addView(t)
+        }
+        overlay.addView(card, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(10)
+            rightMargin = dp(10)
+        })
+        homeView.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        addOverlay = overlay
+    }
+
+    private fun askLogout() = showConfirm("Are you sure that you want to log out?") { logout() }
+
+    // Only the server address for now; more settings come later
+    private fun showSettings() {
+        AlertDialog.Builder(this)
+            .setTitle("Settings")
+            .setItems(arrayOf("Server address")) { _, _ -> showServerDialog() }
             .show()
     }
 
@@ -1722,6 +1774,7 @@ class MainActivity : Activity() {
         if (searchView.visibility == View.VISIBLE) closeSearch()
         closeChat()
         refreshHomeUi()
+        if (tab == 3) setTab(0)
     }
 
     // ---------- chat screen (unchanged for now) ----------
