@@ -1,6 +1,9 @@
 # Chat server. Run in Termux:  python server.py
 import json, os, hashlib, hmac, secrets, threading, re, time, base64, subprocess, tempfile
 import urllib.error, urllib.parse, urllib.request
+import smtplib, ssl
+from email.message import EmailMessage
+from email.utils import formataddr
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -254,6 +257,86 @@ def quiet(u, key):
     return key in u.get("muted", []) or box_of(u, key) != ""
 
 
+# ---------- password reset by email ----------
+MAIL_FILE = os.environ.get("MAIL_FILE", os.path.join(HERE, "mail.json"))
+try:
+    with open(MAIL_FILE) as f:
+        MAIL = json.load(f)
+except Exception:
+    MAIL = None
+RESET_TTL = int(os.environ.get("RESET_TTL", 15 * 60))          # code lifetime (seconds)
+RESET_COOLDOWN = int(os.environ.get("RESET_COOLDOWN", 60))     # seconds between code requests
+RESET_MAX_TRIES = 5
+_forgot_last = {}
+
+
+def send_reset_mail(to, username, code):
+    body = ("Hi %s,\n\nYour Sentence password reset code is:\n\n    %s\n\n"
+            "It works for %d minutes. If you didn't ask for this, you can ignore this email - "
+            "your password has not changed.\n\n- Sentence\n" % (username, code, RESET_TTL // 60))
+    if not MAIL:
+        print("[email is not set up] password reset code for %s: %s" % (username, code))
+        return
+
+    def run():
+        try:
+            msg = EmailMessage()
+            msg["Subject"] = "Your Sentence password reset code"
+            msg["From"] = formataddr((MAIL.get("from_name", "Sentence"), MAIL["user"]))
+            msg["To"] = to
+            msg.set_content(body)
+            mode = MAIL.get("security", "ssl")
+            host = MAIL.get("host", "smtp.gmail.com")
+            port = int(MAIL.get("port", 465 if mode == "ssl" else 587))
+            ctx = ssl.create_default_context()
+            if mode == "ssl":
+                server = smtplib.SMTP_SSL(host, port, timeout=20, context=ctx)
+            else:
+                server = smtplib.SMTP(host, port, timeout=20)
+                if mode == "starttls":
+                    server.starttls(context=ctx)
+            with server:
+                if MAIL.get("password"):
+                    server.login(MAIL["user"], MAIL["password"])
+                server.send_message(msg)
+        except Exception as e:
+            print("could not send the email:", e)
+    threading.Thread(target=run, daemon=True).start()
+
+
+def reset_hash(salt, code):
+    return hashlib.sha256((salt + code).encode()).hexdigest()
+
+
+def find_account(who):
+    who = who.strip().lower()
+    users = db["users"]
+    if who in users:
+        return who
+    for k, u in users.items():
+        if u["email"] == who:
+            return k
+    return None
+
+
+def check_reset(who, code):
+    """Returns the user if the code is right. Wrong guesses are counted."""
+    bad = "That code is invalid or has expired"
+    key = find_account(who)
+    u = db["users"].get(key) if key else None
+    r = u.get("reset") if u else None
+    if not r or now() > r["expires"] or r["tries"] >= RESET_MAX_TRIES:
+        raise Err(400, bad)
+    code = "".join(ch for ch in str(code) if ch.isdigit())
+    if not hmac.compare_digest(r["hash"], reset_hash(r["salt"], code)):
+        r["tries"] += 1
+        if r["tries"] >= RESET_MAX_TRIES:
+            u.pop("reset", None)
+        save()
+        raise Err(400, bad)
+    return u
+
+
 class Err(Exception):
     def __init__(self, code, msg):
         self.code, self.msg = code, msg
@@ -349,6 +432,46 @@ class Handler(BaseHTTPRequestHandler):
             pw = str(body.get("password", ""))
             if not u or not hmac.compare_digest(u["hash"], hash_pw(pw, u["salt"])):
                 raise Err(401, "Wrong username or password")
+            return {"token": u["token"], "username": u["username"]}
+
+        if method == "POST" and path == "/password/forgot":
+            who = str(body.get("who", "")).strip().lower()
+            if not who:
+                raise Err(400, "Enter your email or username")
+            t = now()
+            key = find_account(who)
+            ident = key or who      # one cooldown per account, so email/username can't be alternated
+            wait = RESET_COOLDOWN - (t - _forgot_last.get(ident, 0))
+            if wait > 0:
+                raise Err(429, "Please wait %d seconds before asking for another code" % int(wait + 1))
+            if len(_forgot_last) > 1000:
+                _forgot_last.clear()
+            _forgot_last[ident] = t
+            if key:
+                code = "%06d" % secrets.randbelow(1000000)
+                salt = secrets.token_hex(8)
+                users[key]["reset"] = {"salt": salt, "hash": reset_hash(salt, code),
+                                       "expires": t + RESET_TTL, "tries": 0}
+                save()
+                send_reset_mail(users[key]["email"], users[key]["username"], code)
+            # same answer whether or not the account exists
+            return {"ok": True, "message": "If that account exists, we sent a 6-digit code to its email."}
+
+        if method == "POST" and path == "/password/verify":
+            check_reset(str(body.get("who", "")), body.get("code", ""))
+            return {"ok": True}
+
+        if method == "POST" and path == "/password/reset":
+            who, code, pw = str(body.get("who", "")), body.get("code", ""), str(body.get("password", ""))
+            if len(pw) < 6:
+                raise Err(400, "Password must be at least 6 characters")
+            u = check_reset(who, code)
+            u["salt"] = secrets.token_hex(16)
+            u["hash"] = hash_pw(pw, u["salt"])
+            u["token"] = secrets.token_hex(32)       # signs out every old session
+            u["fcm"] = []
+            u.pop("reset", None)
+            save()
             return {"token": u["token"], "username": u["username"]}
 
         if method == "POST" and path == "/admin/system":
@@ -826,6 +949,7 @@ if __name__ == "__main__":
                 now()
                 save()
     threading.Thread(target=heartbeat, daemon=True).start()
+    print("Email:", "ON" if MAIL else "OFF (reset codes will be printed here instead)")
     print("Push notifications:", "ON" if SA else "OFF (add service-account.json to turn them on)")
     print(f"Chat server running on port {PORT}")
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
