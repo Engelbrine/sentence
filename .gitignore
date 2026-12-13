@@ -7,3 +7,4 @@ server/config.json
 server/service-account.json
 server/admin_key.txt
 server/avatars/
+server/mail.json
