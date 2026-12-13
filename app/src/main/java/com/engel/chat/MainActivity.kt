@@ -1676,8 +1676,14 @@ class MainActivity : Activity() {
         val errorT = errorView()
         val views = ArrayList<View>()
         if (!auto) views.add(serverE)
+        val forgotT = TextView(this)
+        forgotT.text = "Forgot password?"
+        forgotT.textSize = 14f
+        forgotT.setTextColor(cAccent)
+        forgotT.setPadding(0, dp(10), 0, dp(4))
         views.add(userE)
         views.add(passE)
+        views.add(forgotT)
         views.add(errorT)
         val dlg = AlertDialog.Builder(this)
             .setTitle("Log in")
@@ -1686,6 +1692,10 @@ class MainActivity : Activity() {
             .setNegativeButton("Cancel", null)
             .setNeutralButton("Create account") { _, _ -> showSignup() }
             .create()
+        forgotT.setOnClickListener {
+            dlg.dismiss()
+            showForgot(userE.text.toString().trim())
+        }
         dlg.setOnShowListener {
             dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 if (!auto) server = serverE.text.toString().trim()
@@ -1693,6 +1703,129 @@ class MainActivity : Activity() {
                     .put("username", userE.text.toString().trim())
                     .put("password", passE.text.toString())
                 withServer(errorT) { submitAuth("/login", body, errorT, dlg, true) }
+            }
+        }
+        dlg.show()
+    }
+
+    // ---------- forgot password ----------
+
+    // Step 1: where should we send the code?
+    private fun showForgot(prefill: String) {
+        val whoE = field("Email or username", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
+        whoE.setText(prefill)
+        val note = TextView(this)
+        note.text = "We'll email a 6-digit code to the address on your account."
+        note.textSize = 13f
+        note.setTextColor(cSub)
+        note.setPadding(0, dp(8), 0, 0)
+        val errorT = errorView()
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Reset password")
+            .setView(form(whoE, note, errorT))
+            .setPositiveButton("Send code", null)
+            .setNegativeButton("Back") { _, _ -> showLogin() }
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val who = whoE.text.toString().trim()
+                if (who.isEmpty()) {
+                    errorT.text = "Enter your email or username"
+                } else {
+                    errorT.text = ""
+                    withServer(errorT) {
+                        api("POST", "/password/forgot", JSONObject().put("who", who)) { code, j ->
+                            if (code == 200) {
+                                dlg.dismiss()
+                                toast("Check your email for the code")
+                                showEnterCode(who)
+                            } else {
+                                errorT.text = j.optString("error", "Can't reach the server")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        dlg.show()
+    }
+
+    // Step 2: paste the code from the email
+    private fun showEnterCode(who: String) {
+        val codeE = field("6-digit code", InputType.TYPE_CLASS_NUMBER)
+        val note = TextView(this)
+        note.text = "Copy the code from the email and paste it here. It works for 15 minutes."
+        note.textSize = 13f
+        note.setTextColor(cSub)
+        note.setPadding(0, dp(8), 0, 0)
+        val errorT = errorView()
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Enter the code")
+            .setView(form(codeE, note, errorT))
+            .setPositiveButton("Continue", null)
+            .setNeutralButton("Resend code", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val code = codeE.text.toString().filter { it.isDigit() }
+                if (code.isEmpty()) {
+                    errorT.text = "Paste the code from the email"
+                } else {
+                    errorT.text = ""
+                    api("POST", "/password/verify", JSONObject().put("who", who).put("code", code)) { status, j ->
+                        if (status == 200) {
+                            dlg.dismiss()
+                            showNewPassword(who, code)
+                        } else {
+                            errorT.text = j.optString("error", "Can't reach the server")
+                        }
+                    }
+                }
+            }
+            dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                errorT.text = ""
+                api("POST", "/password/forgot", JSONObject().put("who", who)) { status, j ->
+                    if (status == 200) toast("A new code is on its way")
+                    else errorT.text = j.optString("error", "Can't reach the server")
+                }
+            }
+        }
+        dlg.show()
+    }
+
+    // Step 3: choose a new password (you're logged in afterwards)
+    private fun showNewPassword(who: String, code: String) {
+        val passE = field("New password", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val pass2E = field("Repeat new password", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val errorT = errorView()
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("New password")
+            .setView(form(passE, pass2E, errorT))
+            .setPositiveButton("Save password", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val p1 = passE.text.toString()
+                val p2 = pass2E.text.toString()
+                if (p1.length < 6) {
+                    errorT.text = "Password must be at least 6 characters"
+                } else if (p1 != p2) {
+                    errorT.text = "The two passwords don't match"
+                } else {
+                    errorT.text = ""
+                    val body = JSONObject().put("who", who).put("code", code).put("password", p1)
+                    api("POST", "/password/reset", body) { status, j ->
+                        if (status == 200) {
+                            saveSession(j)
+                            dlg.dismiss()
+                            toast("Password changed. You're logged in.")
+                        } else {
+                            errorT.text = j.optString("error", "Can't reach the server")
+                        }
+                    }
+                }
             }
         }
         dlg.show()
