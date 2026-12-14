@@ -1609,7 +1609,7 @@ class MainActivity : Activity() {
         if (server.isNotEmpty()) { run(); return }
         refreshServer(force = true) {
             if (server.isEmpty()) {
-                errorT.text = if (auto) "Can't find the server right now" else "Enter the server address"
+                errorT.text = if (auto) "Couldn't read the server address from GitHub.\nCheck this phone's internet and try again." else "Enter the server address"
             } else {
                 run()
             }
@@ -1627,10 +1627,10 @@ class MainActivity : Activity() {
                 val old = server
                 refreshServer(force = true) {
                     if (server != old) submitAuth(path, body, errorT, dlg, false)
-                    else errorT.text = "Can't reach the server"
+                    else errorT.text = "Can't reach the server\n" + server + "  (code " + code + ")"
                 }
             } else {
-                errorT.text = j.optString("error", "Can't reach the server")
+                errorT.text = j.optString("error", "Can't reach the server\n" + server + "  (code " + code + ")")
             }
         }
     }
