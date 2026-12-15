@@ -1,5 +1,5 @@
 # Chat server. Run in Termux:  python server.py
-import json, os, hashlib, hmac, secrets, threading, re, time, base64, subprocess, tempfile
+import json, os, hashlib, hmac, secrets, threading, re, time, base64, subprocess, tempfile, collections
 import urllib.error, urllib.parse, urllib.request
 import smtplib, ssl
 from email.message import EmailMessage
@@ -337,6 +337,44 @@ def check_reset(who, code):
     return u
 
 
+# ---------- voice calls (audio is relayed through this server) ----------
+RING_TIMEOUT = int(os.environ.get("RING_TIMEOUT", 45))   # seconds a call rings
+BEAT_TIMEOUT = int(os.environ.get("BEAT_TIMEOUT", 15))   # seconds of silence before a call is dropped
+call_cv = threading.Condition()
+calls = {}   # call id -> call (kept in memory only)
+
+
+def call_view(c, me):
+    other = c["callee"] if me == c["caller"] else c["caller"]
+    return {"id": c["id"], "with": db["users"][other]["username"],
+            "role": "caller" if me == c["caller"] else "callee",
+            "state": c["state"], "reason": c.get("reason", "")}
+
+
+def call_reaper():
+    """Ends calls nobody answered and calls where a phone stopped responding."""
+    while True:
+        time.sleep(1)
+        try:
+            with lock:
+                with call_cv:
+                    t = time.time()
+                    for cid, c in list(calls.items()):
+                        if c["state"] == "ringing" and t - c["created"] > RING_TIMEOUT:
+                            c["state"], c["reason"], c["ended"] = "ended", "missed", t
+                            if not c["silent"]:
+                                name = db["users"][c["caller"]]["username"]
+                                push([c["callee"]], {"type": "missed_call", "title": "Missed call",
+                                                     "body": name + " called you", "from": name, "call_id": cid})
+                        elif c["state"] == "active" and any(t - c["beat"][k] > BEAT_TIMEOUT for k in c["beat"]):
+                            c["state"], c["reason"], c["ended"] = "ended", "lost", t
+                        elif c["state"] == "ended" and t - c["ended"] > 60:
+                            del calls[cid]
+                    call_cv.notify_all()
+        except Exception as e:
+            print("call reaper:", e)
+
+
 class Err(Exception):
     def __init__(self, code, msg):
         self.code, self.msg = code, msg
@@ -364,6 +402,8 @@ class Handler(BaseHTTPRequestHandler):
     def handle_req(self, method):
         u = urlparse(self.path)
         try:
+            if u.path == "/call/audio":
+                return self.handle_audio(method, u)
             body = {}
             if method == "POST":
                 n = int(self.headers.get("Content-Length", 0))
@@ -397,6 +437,59 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(e.code, {"error": e.msg})
         except Exception:
             self.reply(400, {"error": "Bad request"})
+
+    def handle_audio(self, method, u):
+        """Raw audio in, raw audio out. Chunks are framed: [2-byte length][bytes]."""
+        q = parse_qs(u.query)
+        with lock:
+            me = self.current_user()
+        cid = q.get("id", [""])[0]
+        if method == "POST":
+            n = int(self.headers.get("Content-Length", 0))
+            if n > 200000:
+                raise Err(413, "Too big")
+            data = self.rfile.read(n)
+            chunks, i = [], 0
+            while i + 2 <= len(data):
+                ln = int.from_bytes(data[i:i + 2], "big")
+                i += 2
+                if ln == 0 or i + ln > len(data):
+                    break
+                chunks.append(data[i:i + ln])
+                i += ln
+            with call_cv:
+                c = calls.get(cid)
+                if not c or me not in (c["caller"], c["callee"]):
+                    raise Err(404, "No such call")
+                if c["state"] != "active":
+                    raise Err(409, "The call is not active")
+                c["beat"][me] = time.time()
+                for ch in chunks:
+                    c["seq"][me] += 1
+                    c["buf"][me].append((c["seq"][me], ch))
+                call_cv.notify_all()
+            return self.reply(200, {"ok": True})
+        since = int(q.get("since", ["0"])[0])
+        deadline = time.time() + 1.0
+        with call_cv:
+            while True:
+                c = calls.get(cid)
+                if not c or me not in (c["caller"], c["callee"]):
+                    raise Err(404, "No such call")
+                other = c["callee"] if me == c["caller"] else c["caller"]
+                c["beat"][me] = time.time()
+                items = [(sq, b) for (sq, b) in c["buf"][other] if sq > since]
+                if items or c["state"] != "active" or time.time() >= deadline:
+                    break
+                call_cv.wait(timeout=max(0.05, deadline - time.time()))
+            state = c["state"]
+        out = b"".join(sq.to_bytes(4, "big") + len(b).to_bytes(2, "big") + b for sq, b in items)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(out)))
+        self.send_header("X-Call-State", state)
+        self.end_headers()
+        self.wfile.write(out)
 
     def do_GET(self):
         self.handle_req("GET")
@@ -588,6 +681,78 @@ class Handler(BaseHTTPRequestHandler):
             db["users"][new.lower()]["name_changed"] = int(now())
             save()
             return {"username": new}
+
+        if method == "POST" and path == "/call/start":
+            t = str(body.get("to", "")).strip().lower()
+            if t not in mu["friends"]:
+                raise Err(403, "You can only call your friends")
+            if box_of(mu, t):
+                raise Err(403, "Remove this chat from Archives or Ignored chats to call")
+            with call_cv:
+                for c in calls.values():
+                    if c["state"] in ("ringing", "active"):
+                        if me in (c["caller"], c["callee"]):
+                            raise Err(409, "You're already on a call")
+                        if t in (c["caller"], c["callee"]):
+                            raise Err(409, "They're on another call")
+                cid = secrets.token_hex(6)
+                # their "Calls" switch off, or the chat archived/ignored: it rings for you only
+                silent = box_of(users[t], me) != "" or not notif_for(users[t], me)["calls"]
+                t0 = time.time()
+                calls[cid] = {"id": cid, "caller": me, "callee": t, "state": "ringing", "created": t0,
+                              "silent": silent, "beat": {me: t0, t: t0}, "seq": {me: 0, t: 0},
+                              "buf": {me: collections.deque(maxlen=200), t: collections.deque(maxlen=200)}}
+            if not silent:
+                push([t], {"type": "call", "title": "Incoming call", "body": mu["username"] + " is calling you",
+                           "from": mu["username"], "call_id": cid})
+            return {"id": cid, "state": "ringing"}
+
+        if method == "POST" and path == "/call/answer":
+            with call_cv:
+                c = calls.get(str(body.get("id", "")))
+                if not c or c["callee"] != me:
+                    raise Err(404, "No such call")
+                if c["state"] != "ringing":
+                    raise Err(409, "This call is no longer ringing")
+                t0 = time.time()
+                c["state"] = "active"
+                c["beat"] = {c["caller"]: t0, c["callee"]: t0}
+                call_cv.notify_all()
+            return {"state": "active"}
+
+        if method == "POST" and path == "/call/end":
+            cancel_push = None
+            with call_cv:
+                c = calls.get(str(body.get("id", "")))
+                if not c or me not in (c["caller"], c["callee"]):
+                    raise Err(404, "No such call")
+                if c["state"] != "ended":
+                    was = c["state"]
+                    c["state"], c["ended"] = "ended", time.time()
+                    c["reason"] = "hangup" if was == "active" else ("cancelled" if me == c["caller"] else "declined")
+                    if was == "ringing" and me == c["caller"] and not c["silent"]:
+                        cancel_push = c
+                    call_cv.notify_all()
+            if cancel_push:
+                push([cancel_push["callee"]], {"type": "call_end", "call_id": cancel_push["id"]})
+            return {"ok": True}
+
+        if method == "GET" and path == "/call/current":
+            cid = q.get("id", [""])[0]
+            with call_cv:
+                found = None
+                if cid:
+                    c = calls.get(cid)
+                    if c and me in (c["caller"], c["callee"]):
+                        found = c
+                else:
+                    for c in calls.values():
+                        if c["state"] in ("ringing", "active") and me in (c["caller"], c["callee"]):
+                            if c["state"] == "ringing" and me == c["callee"] and c["silent"]:
+                                continue
+                            found = c
+                            break
+                return {"call": call_view(found, me) if found else None}
 
         if method == "POST" and path == "/archive":
             chat = str(body.get("chat", "")).strip().lower()
@@ -949,6 +1114,7 @@ if __name__ == "__main__":
                 now()
                 save()
     threading.Thread(target=heartbeat, daemon=True).start()
+    threading.Thread(target=call_reaper, daemon=True).start()
     print("Email:", "ON" if MAIL else "OFF (reset codes will be printed here instead)")
     print("Push notifications:", "ON" if SA else "OFF (add service-account.json to turn them on)")
     print(f"Chat server running on port {PORT}")
