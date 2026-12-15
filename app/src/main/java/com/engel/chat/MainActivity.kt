@@ -385,15 +385,18 @@ class MainActivity : Activity() {
         buildSearch()
         buildOther()
         buildBox()
+        buildCall()
         root.addView(homeView, FrameLayout.LayoutParams(-1, -1))
         root.addView(boxView, FrameLayout.LayoutParams(-1, -1))
         root.addView(chatView, FrameLayout.LayoutParams(-1, -1))
         root.addView(searchView, FrameLayout.LayoutParams(-1, -1))
         root.addView(otherView, FrameLayout.LayoutParams(-1, -1))
+        root.addView(callView, FrameLayout.LayoutParams(-1, -1))
         chatView.visibility = View.GONE
         searchView.visibility = View.GONE
         otherView.visibility = View.GONE
         boxView.visibility = View.GONE
+        callView.visibility = View.GONE
         refreshHomeUi()
         refreshServer(force = true)
         ready = true
@@ -550,6 +553,12 @@ class MainActivity : Activity() {
     private fun poll() {
         if (!ready || token.isEmpty()) return
         if (server.isEmpty()) { refreshServer(); return }
+        // is someone calling me?
+        if (callId.isEmpty()) {
+            api("GET", "/call/current") { code, j ->
+                if (code == 200 && callId.isEmpty()) handleCallInfo(j.optJSONObject("call"))
+            }
+        }
         val who = chatWith
         if (who == null) {
             api("GET", "/overview") { code, j ->
@@ -1920,6 +1929,7 @@ class MainActivity : Activity() {
     }
 
     private fun logout() {
+        if (callId.isNotEmpty()) hangUp()
         val ft = prefs.getString("fcm_token", "") ?: ""
         if (token.isNotEmpty() && ft.isNotEmpty()) {
             api("POST", "/fcm/unregister", JSONObject().put("token", ft)) { _, _ -> }
@@ -2604,6 +2614,326 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------- voice calls ----------
+
+    private var callId = ""
+    private var lastEndedCall = ""
+    private var callPeer = ""
+    private var callRole = ""
+    private var callState = ""
+    private var callFails = 0
+    private var callStartMs = 0L
+    private var engine: CallEngine? = null
+    private var ringtone: android.media.Ringtone? = null
+    private var micMuted = false
+    private var speakerOn = false
+    private var pendingMic: (() -> Unit)? = null
+    private lateinit var callView: FrameLayout
+    private lateinit var callAvatarHolder: FrameLayout
+    private lateinit var callNameT: TextView
+    private lateinit var callStatusT: TextView
+    private lateinit var callButtons: LinearLayout
+    private lateinit var callBtn: ImageButton
+    private lateinit var videoBtn: ImageButton
+
+    private fun buildCall() {
+        callView = FrameLayout(this)
+        callView.isClickable = true
+        callView.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(Color.parseColor("#3631AD"), Color.parseColor("#150F55")))
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.gravity = Gravity.CENTER_HORIZONTAL
+        col.setPadding(dp(24), dp(90), dp(24), dp(56))
+        callAvatarHolder = FrameLayout(this)
+        col.addView(callAvatarHolder, LinearLayout.LayoutParams(dp(150), dp(150)))
+        callNameT = TextView(this)
+        callNameT.textSize = 30f
+        callNameT.typeface = fBold
+        callNameT.setTextColor(Color.WHITE)
+        callNameT.gravity = Gravity.CENTER
+        callNameT.maxLines = 1
+        callNameT.ellipsize = TextUtils.TruncateAt.END
+        col.addView(callNameT, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(24) })
+        callStatusT = TextView(this)
+        callStatusT.textSize = 18f
+        callStatusT.typeface = fSemi
+        callStatusT.setTextColor(Color.parseColor("#C9C9E8"))
+        callStatusT.gravity = Gravity.CENTER
+        col.addView(callStatusT, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        col.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+        callButtons = LinearLayout(this)
+        callButtons.orientation = LinearLayout.HORIZONTAL
+        callButtons.gravity = Gravity.CENTER
+        col.addView(callButtons, LinearLayout.LayoutParams(-1, -2))
+        callView.addView(col, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun renderCallButtons() {
+        callButtons.removeAllViews()
+        val red = Color.parseColor("#FF4D4D")
+        val green = Color.parseColor("#2ECC71")
+        val off = Color.parseColor("#33FFFFFF")
+        fun add(icon: Int, bg: Int, onClick: () -> Unit) {
+            val b = ImageView(this)
+            b.setImageResource(icon)
+            b.scaleType = ImageView.ScaleType.FIT_CENTER
+            val pad = dp(20)
+            b.setPadding(pad, pad, pad, pad)
+            b.background = circleBg(bg)
+            b.setOnClickListener { onClick() }
+            callButtons.addView(b, LinearLayout.LayoutParams(dp(70), dp(70)).apply { setMargins(dp(14), 0, dp(14), 0) })
+        }
+        if (callRole == "callee" && callState == "ringing") {
+            add(R.drawable.ic_call_end, red) { declineCall() }
+            add(R.drawable.ic_call, green) { answerCall() }
+        } else if (callState == "active") {
+            add(if (micMuted) R.drawable.ic_mic_off else R.drawable.ic_mic, if (micMuted) cAccent else off) { toggleMute() }
+            add(R.drawable.ic_volume, if (speakerOn) cAccent else off) { toggleSpeaker() }
+            add(R.drawable.ic_call_end, red) { hangUp() }
+        } else if (callState == "ringing") {
+            add(R.drawable.ic_call_end, red) { hangUp() }
+        }
+    }
+
+    private fun onCallButton() {
+        val who = chatWith ?: return
+        if (who == "sys") return
+        if (who.startsWith("g:")) {
+            toast("Group calls are coming soon")
+            return
+        }
+        startCall(who)
+    }
+
+    // Calls need the microphone: ask first if we don't have it yet
+    private fun needMic(action: () -> Unit) {
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingMic = action
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 88)
+        } else {
+            action()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 88) {
+            val action = pendingMic
+            pendingMic = null
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) action?.invoke()
+            else toast("Calls need permission to use the microphone")
+        }
+    }
+
+    private fun startCall(name: String) {
+        if (callId.isNotEmpty()) {
+            toast("You're already on a call")
+            return
+        }
+        needMic {
+            api("POST", "/call/start", JSONObject().put("to", name)) { code, j ->
+                if (code == 200) beginCall(j.getString("id"), name, "caller")
+                else toast(j.optString("error", "Couldn't start the call"))
+            }
+        }
+    }
+
+    private fun beginCall(id: String, peer: String, role: String) {
+        callId = id
+        callPeer = peer
+        callRole = role
+        callState = "ringing"
+        callFails = 0
+        micMuted = false
+        speakerOn = false
+        callNameT.text = peer
+        callAvatarHolder.removeAllViews()
+        callAvatarHolder.addView(avatar(peer, 150), FrameLayout.LayoutParams(-1, -1))
+        callStatusT.text = if (role == "caller") "Calling\u2026" else "Incoming call"
+        renderCallButtons()
+        callView.visibility = View.VISIBLE
+        setBars(Color.parseColor("#3631AD"), Color.parseColor("#150F55"))
+        if (role == "callee") {
+            getSystemService(android.app.NotificationManager::class.java).cancel("call".hashCode())
+            startRinging()
+        }
+        ui.removeCallbacks(callTicker)
+        ui.postDelayed(callTicker, 800)
+    }
+
+    // While a call exists, ask the server how it's going (answered? hung up?)
+    private val callTicker = object : Runnable {
+        override fun run() {
+            if (callId.isEmpty()) return
+            val id = callId
+            api("GET", "/call/current?id=$id") { code, j ->
+                if (callId == id) {
+                    if (code == 200) {
+                        callFails = 0
+                        handleCallInfo(j.optJSONObject("call"))
+                    } else if (code == 401 || ++callFails > 12) {
+                        endCallUi("lost")
+                    }
+                }
+            }
+            ui.postDelayed(this, 800)
+        }
+    }
+
+    private fun handleCallInfo(c: JSONObject?) {
+        if (callId.isEmpty()) {
+            if (c != null && c.optString("role") == "callee" && c.optString("state") == "ringing" &&
+                c.optString("id") != lastEndedCall
+            ) {
+                beginCall(c.getString("id"), c.optString("with"), "callee")
+            }
+            return
+        }
+        if (c == null || c.optString("id") != callId) {
+            endCallUi("ended")
+            return
+        }
+        val st = c.optString("state")
+        if (st == "active" && callState != "active") onCallActive()
+        else if (st == "ended") endCallUi(c.optString("reason", "hangup"))
+    }
+
+    private fun onCallActive() {
+        callState = "active"
+        stopRinging()
+        callStartMs = System.currentTimeMillis()
+        val id = callId
+        val base = if (server.startsWith("http")) server else "http://$server"
+        val eng = CallEngine(base, token, id) { ui.post { if (callId == id) endCallUi("ended") } }
+        engine = eng
+        eng.muted = micMuted
+        val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+        am.mode = android.media.AudioManager.MODE_IN_COMMUNICATION
+        am.isSpeakerphoneOn = speakerOn
+        try {
+            startForegroundService(Intent(this, CallService::class.java).putExtra("name", callPeer))
+        } catch (e: Exception) {
+        }
+        eng.start()
+        renderCallButtons()
+        ui.removeCallbacks(timerTick)
+        ui.post(timerTick)
+    }
+
+    private val timerTick = object : Runnable {
+        override fun run() {
+            if (callState != "active") return
+            val sec = (System.currentTimeMillis() - callStartMs) / 1000
+            callStatusT.text = String.format("%02d:%02d", sec / 60, sec % 60)
+            ui.postDelayed(this, 1000)
+        }
+    }
+
+    private fun answerCall() {
+        needMic {
+            api("POST", "/call/answer", JSONObject().put("id", callId)) { code, j ->
+                if (code == 200) {
+                    stopRinging()
+                    onCallActive()
+                } else {
+                    toast(j.optString("error", "Couldn't answer"))
+                    endCallUi("ended")
+                }
+            }
+        }
+    }
+
+    private fun declineCall() {
+        val id = callId
+        if (id.isEmpty()) return
+        api("POST", "/call/end", JSONObject().put("id", id)) { _, _ -> }
+        endCallUi("declined")
+    }
+
+    private fun hangUp() {
+        val id = callId
+        if (id.isEmpty()) return
+        api("POST", "/call/end", JSONObject().put("id", id)) { _, _ -> }
+        endCallUi(if (callState == "ringing") "cancelled" else "hangup")
+    }
+
+    private fun toggleMute() {
+        micMuted = !micMuted
+        engine?.muted = micMuted
+        renderCallButtons()
+    }
+
+    private fun toggleSpeaker() {
+        speakerOn = !speakerOn
+        (getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager).isSpeakerphoneOn = speakerOn
+        renderCallButtons()
+    }
+
+    private fun endCallUi(reason: String) {
+        if (callId.isEmpty()) return
+        lastEndedCall = callId
+        val role = callRole
+        engine?.stop()
+        engine = null
+        stopRinging()
+        ui.removeCallbacks(callTicker)
+        ui.removeCallbacks(timerTick)
+        try {
+            stopService(Intent(this, CallService::class.java))
+        } catch (e: Exception) {
+        }
+        val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+        am.mode = android.media.AudioManager.MODE_NORMAL
+        am.isSpeakerphoneOn = false
+        callState = "ended"
+        callId = ""
+        callStatusT.text = when (reason) {
+            "declined" -> if (role == "caller") "Call declined" else "Call ended"
+            "cancelled" -> "Call cancelled"
+            "missed" -> if (role == "caller") "No answer" else "Missed call"
+            "lost" -> "Call lost"
+            else -> "Call ended"
+        }
+        callButtons.removeAllViews()
+        ui.postDelayed({
+            if (callId.isEmpty()) {
+                callView.visibility = View.GONE
+                if (chatView.visibility == View.VISIBLE || searchView.visibility == View.VISIBLE) setBars(cGray, Color.WHITE)
+                else setBars(cGray, cGray)
+            }
+        }, 1300)
+    }
+
+    private fun startRinging() {
+        try {
+            val r = android.media.RingtoneManager.getRingtone(this,
+                android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_RINGTONE))
+            if (Build.VERSION.SDK_INT >= 28) r.isLooping = true
+            r.play()
+            ringtone = r
+        } catch (e: Exception) {
+        }
+        try {
+            val v = getSystemService(Context.VIBRATOR_SERVICE) as android.os.Vibrator
+            v.vibrate(android.os.VibrationEffect.createWaveform(longArrayOf(0, 700, 700), 0))
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun stopRinging() {
+        try {
+            ringtone?.stop()
+        } catch (e: Exception) {
+        }
+        ringtone = null
+        try {
+            (getSystemService(Context.VIBRATOR_SERVICE) as android.os.Vibrator).cancel()
+        } catch (e: Exception) {
+        }
+    }
+
     // ---------- Archived chats / Ignored chats / Archived groups ----------
 
     private inner class BoxAdapter : BaseAdapter() {
@@ -3018,6 +3348,18 @@ class MainActivity : Activity() {
         bar.addView(back, LinearLayout.LayoutParams(dp(44), dp(46)))
         bar.addView(chatAvatarHolder, LinearLayout.LayoutParams(dp(46), dp(46)))
         bar.addView(chatTitle, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(12), 0, 0, 0) })
+        callBtn = ImageButton(this)
+        callBtn.setImageResource(R.drawable.ic_call_indigo)
+        callBtn.scaleType = ImageView.ScaleType.CENTER
+        callBtn.background = null
+        callBtn.setOnClickListener { onCallButton() }
+        videoBtn = ImageButton(this)
+        videoBtn.setImageResource(R.drawable.ic_videocam_indigo)
+        videoBtn.scaleType = ImageView.ScaleType.CENTER
+        videoBtn.background = null
+        videoBtn.setOnClickListener { toast("Video calls are coming soon") }
+        bar.addView(callBtn, LinearLayout.LayoutParams(dp(44), dp(48)))
+        bar.addView(videoBtn, LinearLayout.LayoutParams(dp(44), dp(48)))
         bar.addView(more, LinearLayout.LayoutParams(dp(48), dp(48)))
         chatView.addView(bar)
 
@@ -3113,6 +3455,8 @@ class MainActivity : Activity() {
         chatTitle.text = title
         chatAvatarHolder.removeAllViews()
         setChatAvatar(key, title)
+        callBtn.visibility = if (key == "sys") View.GONE else View.VISIBLE
+        videoBtn.visibility = if (key == "sys") View.GONE else View.VISIBLE
         val box = when {
             key == "sys" -> ""
             key.startsWith("g:") -> groups.firstOrNull { "g:" + it.id == key }?.box ?: ""
@@ -3145,6 +3489,7 @@ class MainActivity : Activity() {
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
         when {
+            callView.visibility == View.VISIBLE -> moveTaskToBack(true)
             otherView.visibility == View.VISIBLE -> closeOther()
             menuOverlay != null -> dismissMenu()
             addOverlay != null -> dismissAdd()

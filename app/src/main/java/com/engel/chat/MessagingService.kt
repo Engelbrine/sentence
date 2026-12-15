@@ -1,5 +1,6 @@
 package com.engel.chat
 
+import android.app.NotificationManager
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import org.json.JSONObject
@@ -35,8 +36,13 @@ class MessagingService : FirebaseMessagingService() {
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
-        if (AppState.foreground) return
         val d = message.data
+        // the caller hung up before you answered: stop the ringing
+        if (d["type"] == "call_end") {
+            getSystemService(NotificationManager::class.java).cancel("call".hashCode())
+            return
+        }
+        if (AppState.foreground) return
         val type = d["type"] ?: return
         val title = d["title"] ?: "Sentence"
         val body = d["body"] ?: ""
@@ -57,6 +63,13 @@ class MessagingService : FirebaseMessagingService() {
             }
             "system" -> {
                 Notifier.show(this, "messages", "system".hashCode(), title, body, mapOf("system" to "1"))
+            }
+            "call" -> {
+                Notifier.show(this, "calls", "call".hashCode(), title, body, mapOf("call_id" to (d["call_id"] ?: "")), true)
+            }
+            "missed_call" -> {
+                val from = d["from"] ?: ""
+                Notifier.show(this, "messages", ("missed:" + from).hashCode(), title, body, mapOf("chat" to from))
             }
             "request" -> {
                 val from = d["from"] ?: ""
