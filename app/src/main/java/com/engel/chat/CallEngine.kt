@@ -24,7 +24,7 @@ class CallEngine(
     private var finished = false
 
     private val rate = 16000
-    private val chunkMs = 160
+    private val chunkMs = 100
     private val outQueue = LinkedBlockingQueue<ByteArray>()
     private val playQueue = LinkedBlockingQueue<ByteArray>()
     private var record: AudioRecord? = null
@@ -92,7 +92,7 @@ class CallEngine(
                     for (i in 0 until chunkSamples) out[i] = toUlaw(pcm[i].toInt())
                 }
                 outQueue.offer(out)
-                while (outQueue.size > 25) outQueue.poll()
+                while (outQueue.size > 6) outQueue.poll()   // never fall far behind the microphone
             }
         } catch (e: Exception) {
             finish("lost")
@@ -205,6 +205,41 @@ class CallEngine(
 
     // ---------- speaker ----------
 
+    // How many pieces we keep ready before playing. It grows if the network is jumpy
+    // and shrinks again when things are smooth.
+    @Volatile private var target = 2
+
+    private fun isQuiet(chunk: ByteArray): Boolean {
+        var sum = 0L
+        var n = 0
+        var i = 0
+        while (i < chunk.size) {
+            sum += Math.abs(fromUlaw(chunk[i]).toInt())
+            n++
+            i += 8
+        }
+        return n == 0 || sum / n < 300
+    }
+
+    // If audio piled up (a slow moment on the network), skip ahead so the call doesn't lag
+    // behind. Quiet pieces are dropped first, so you usually don't hear it.
+    private fun trimBacklog() {
+        while (playQueue.size > target + 1) {
+            var removed = false
+            val iter = playQueue.iterator()
+            while (iter.hasNext()) {
+                if (isQuiet(iter.next())) {
+                    iter.remove()
+                    removed = true
+                    break
+                }
+            }
+            if (!removed) {
+                if (playQueue.size > target + 3) playQueue.poll() else break
+            }
+        }
+    }
+
     private fun playLoop() {
         try {
             val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -222,20 +257,32 @@ class CallEngine(
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .build()
                 )
-                .setBufferSizeInBytes(maxOf(minBuf, rate * 2 * chunkMs / 1000 * 4))
+                .setBufferSizeInBytes(maxOf(minBuf, rate * 2 * chunkMs / 1000 * 2))
                 .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build()
             track = trk
             trk.play()
             var started = false
+            var changed = System.currentTimeMillis()
             while (running) {
+                val now = System.currentTimeMillis()
+                if (target > 2 && now - changed > 15000) {
+                    target--
+                    changed = now
+                }
                 // wait for a small cushion of audio so the sound doesn't stutter
                 if (!started) {
-                    if (playQueue.size >= 2) started = true else { Thread.sleep(20); continue }
+                    if (playQueue.size >= target) started = true else { Thread.sleep(10); continue }
                 }
-                val chunk = playQueue.poll(400, TimeUnit.MILLISECONDS)
-                if (chunk == null) { started = false; continue }
-                while (playQueue.size > 10) playQueue.poll()   // fell behind: skip ahead
+                val chunk = playQueue.poll(300, TimeUnit.MILLISECONDS)
+                if (chunk == null) {   // ran dry: ask for a bigger cushion next time
+                    started = false
+                    if (target < 5) target++
+                    changed = now
+                    continue
+                }
+                trimBacklog()
                 val shorts = ShortArray(chunk.size) { fromUlaw(chunk[it]) }
                 trk.write(shorts, 0, shorts.size)
             }
