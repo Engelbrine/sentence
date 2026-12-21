@@ -104,6 +104,8 @@ def send_all(tokens, data):
             "Authorization": "Bearer " + at, "Content-Type": "application/json"})
         try:
             urllib.request.urlopen(req, timeout=15)
+            if data.get("type") == "call":
+                print("[call] Google accepted the ring notification")
         except urllib.error.HTTPError as e:
             if e.code == 404:          # token no longer valid (app uninstalled)
                 dead.append(t)
@@ -120,11 +122,20 @@ def send_all(tokens, data):
 
 def push(keys, data):
     """Send a notification to every device of the given users (runs in the background)."""
+    is_call = data.get("type") == "call"
     if not SA:
+        if is_call:
+            print("[call] NO ring sent: push notifications are OFF (service-account.json missing)")
         return
     tokens = []
     for k in keys:
         tokens += db["users"][k].get("fcm", [])
+    if is_call:
+        who = ", ".join(db["users"][k]["username"] for k in keys)
+        if tokens:
+            print("[call] ringing %s: sending to %d phone(s)" % (who, len(tokens)))
+        else:
+            print("[call] NO ring sent: %s has no phone registered for push (they must open the app once, logged in, with the Firebase build)" % who)
     if tokens:
         data = {k: str(v)[:600] for k, v in data.items()}
         threading.Thread(target=send_all, args=(tokens, data), daemon=True).start()
