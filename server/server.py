@@ -27,6 +27,7 @@ db.setdefault("next_gmsg", 1)
 db.setdefault("system", [])
 db.setdefault("next_sys", 1)
 db.setdefault("next_note", 1)
+db.setdefault("media", {})
 
 
 def save():
@@ -242,6 +243,11 @@ def rename_user(old, new_name):
     for m in db["gmessages"]:
         if m["from"] == old:
             m["from"] = new
+    for md in db["media"].values():
+        if md["from"] == old:
+            md["from"] = new
+        if md["to"] == old:
+            md["to"] = new
     try:
         os.replace(os.path.join(AVATAR_DIR, old + ".jpg"), os.path.join(AVATAR_DIR, new + ".jpg"))
     except OSError:
@@ -386,6 +392,31 @@ def call_reaper():
             print("call reaper:", e)
 
 
+# ---------- photos in chats ----------
+MEDIA_DIR = os.path.join(HERE, "media")
+os.makedirs(MEDIA_DIR, exist_ok=True)
+MEDIA_MAX = 3 * 1000 * 1000          # biggest photo accepted (bytes)
+MEDIA_KEEP = 30 * 24 * 3600          # photos are deleted from the server after 30 days
+
+
+def msg_json(m):
+    out = {"id": m["id"], "from": db["users"][m["from"]]["username"], "text": m["text"], "ts": m.get("ts", 0)}
+    if m.get("image"):
+        out["image"] = m["image"]
+    return out
+
+
+def prune_media():
+    cutoff = time.time() - MEDIA_KEEP
+    for mid, md in list(db["media"].items()):
+        if md.get("ts", 0) < cutoff:
+            try:
+                os.remove(os.path.join(MEDIA_DIR, mid + ".jpg"))
+            except OSError:
+                pass
+            del db["media"][mid]
+
+
 class Err(Exception):
     def __init__(self, code, msg):
         self.code, self.msg = code, msg
@@ -415,6 +446,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if u.path == "/call/audio":
                 return self.handle_audio(method, u)
+            if u.path == "/media/send" and method == "POST":
+                return self.handle_media_upload(u)
             body = {}
             if method == "POST":
                 n = int(self.headers.get("Content-Length", 0))
@@ -501,6 +534,68 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Call-State", state)
         self.end_headers()
         self.wfile.write(out)
+
+    def handle_media_upload(self, u):
+        """A photo (JPEG bytes) sent into a chat or a group."""
+        q = parse_qs(u.query)
+        with lock:
+            me = self.current_user()
+        n = int(self.headers.get("Content-Length", 0))
+        if n <= 0 or n > MEDIA_MAX:
+            raise Err(413, "That photo is too big")
+        data = self.rfile.read(n)
+        if data[:2] != b"\xff\xd8":
+            raise Err(400, "Photos must be JPEG")
+        w = max(0, min(int(q.get("w", ["0"])[0]), 10000))
+        h = max(0, min(int(q.get("h", ["0"])[0]), 10000))
+        with lock:
+            users = db["users"]
+            mu = users[me]
+            if q.get("group"):
+                try:
+                    gid = str(int(q["group"][0]))
+                except ValueError:
+                    raise Err(400, "Bad group")
+                g = db["groups"].get(gid)
+                if not g or me not in g["members"]:
+                    raise Err(404, "No such group")
+                if box_of(mu, "g:" + gid):
+                    raise Err(403, "Remove this group from Archives to send photos")
+                dest = "g:" + gid
+            else:
+                t = q.get("to", [""])[0].strip().lower()
+                if t not in mu["friends"]:
+                    raise Err(403, "You're not friends with that user")
+                if box_of(mu, t):
+                    raise Err(403, "Remove this chat from Archives or Ignored chats to send photos")
+                dest = t
+            mid = secrets.token_hex(10)
+            with open(os.path.join(MEDIA_DIR, mid + ".jpg"), "wb") as f:
+                f.write(data)
+            db["media"][mid] = {"from": me, "to": dest, "ts": int(time.time()), "size": n}
+            image = {"id": mid, "w": w, "h": h, "size": n}
+            if dest.startswith("g:"):
+                msg = {"id": db["next_gmsg"], "group": int(gid), "from": me, "text": "\U0001F4F7 Photo",
+                       "ts": int(time.time()), "image": image}
+                db["next_gmsg"] += 1
+                db["gmessages"].append(msg)
+                del db["gmessages"][:-10000]
+                save()
+                push([m for m in g["members"] if m != me and not quiet(users[m], "g:" + gid)],
+                     {"type": "group", "title": g["name"], "body": mu["username"] + ": \U0001F4F7 Photo",
+                      "group_id": gid, "group_name": g["name"]})
+            else:
+                msg = {"id": db["next_id"], "from": me, "to": dest, "text": "\U0001F4F7 Photo",
+                       "ts": int(time.time()), "image": image}
+                db["next_id"] += 1
+                db["messages"].append(msg)
+                del db["messages"][:-5000]
+                save()
+                if not quiet(users[dest], me):
+                    push([dest], {"type": "chat", "title": mu["username"], "body": "\U0001F4F7 Photo",
+                                  "from": mu["username"]})
+            result = {"id": msg["id"], "media": mid}
+        self.reply(200, result)
 
     def do_GET(self):
         self.handle_req("GET")
@@ -839,6 +934,24 @@ class Handler(BaseHTTPRequestHandler):
             save()
             return {"ok": True}
 
+        if method == "GET" and path == "/media":
+            md = db["media"].get(q.get("id", [""])[0])
+            gone = "That image is no longer available"
+            if not md:
+                raise Err(404, gone)
+            if md["to"].startswith("g:"):
+                g = db["groups"].get(md["to"][2:])
+                allowed = bool(g) and me in g["members"]
+            else:
+                allowed = me in (md["from"], md["to"])
+            if not allowed:
+                raise Err(404, gone)
+            try:
+                with open(os.path.join(MEDIA_DIR, q["id"][0] + ".jpg"), "rb") as f:
+                    return {"_bytes": f.read()}
+            except OSError:
+                raise Err(404, gone)
+
         if method == "GET" and path == "/users/profile":
             key = q.get("user", [""])[0].strip().lower()
             u = users.get(key)
@@ -965,8 +1078,7 @@ class Handler(BaseHTTPRequestHandler):
                     rd[t] = conv[-1]["id"]
                     save()
             return {"messages": [
-                {"id": m["id"], "from": users[m["from"]]["username"], "text": m["text"], "ts": m.get("ts", 0)}
-                for m in conv if m["id"] > since]}
+                msg_json(m) for m in conv if m["id"] > since]}
 
         if method == "POST" and path == "/fcm/register":
             tok = str(body.get("token", "")).strip()
@@ -1058,8 +1170,7 @@ class Handler(BaseHTTPRequestHandler):
                     rd[me] = gconv[-1]["id"]
                     save()
             return {"messages": [
-                {"id": m["id"], "from": users[m["from"]]["username"], "text": m["text"], "ts": m.get("ts", 0)}
-                for m in gconv if m["id"] > since]}
+                msg_json(m) for m in gconv if m["id"] > since]}
 
         if method == "POST" and path == "/groups/send":
             gid, g = my_group(body.get("group"))
@@ -1123,6 +1234,7 @@ if __name__ == "__main__":
             time.sleep(300)
             with lock:
                 now()
+                prune_media()
                 save()
     threading.Thread(target=heartbeat, daemon=True).start()
     threading.Thread(target=call_reaper, daemon=True).start()
