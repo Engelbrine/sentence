@@ -12,6 +12,7 @@ import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Shader
@@ -32,6 +33,7 @@ import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.Window
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -43,12 +45,14 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -59,7 +63,8 @@ data class BoxItem(val key: String, val title: String, val last: String, val las
 data class Prefs(val mentions: Boolean = true, val images: Boolean = true, val calls: Boolean = true, val voice: Boolean = true)
 data class Friend(val name: String, val last: String, val lastFrom: String, val avatarV: Int = 0,
                   val unread: Int = 0, val lastTs: Long = 0, val status: String = "", val muted: Boolean = false, val prefs: Prefs = Prefs(), val box: String = "")
-data class Msg(val id: Int, val from: String, val text: String, val ts: Long)
+data class ImgInfo(val id: String, val w: Int, val h: Int, val size: Int)
+data class Msg(val id: Int, val from: String, val text: String, val ts: Long, val image: ImgInfo? = null)
 data class Group(val id: Int, val name: String, val count: Int, val last: String, val lastFrom: String, val members: List<String> = listOf(),
                  val unread: Int = 0, val lastTs: Long = 0, val muted: Boolean = false, val prefs: Prefs = Prefs(), val box: String = "")
 data class Found(val name: String, val status: String, val avatarV: Int = 0)
@@ -400,6 +405,7 @@ class MainActivity : Activity() {
         refreshHomeUi()
         refreshServer(force = true)
         ready = true
+        pruneImageCache()
         startNotifier()
         handleIntent(intent)
     }
@@ -638,7 +644,9 @@ class MainActivity : Activity() {
                         val o = arr.getJSONObject(i)
                         val id = o.getInt("id")
                         if (id > lastId) {
-                            msgs.add(Msg(id, o.getString("from"), o.getString("text"), o.optLong("ts", 0)))
+                            val im = o.optJSONObject("image")
+                            msgs.add(Msg(id, o.getString("from"), o.getString("text"), o.optLong("ts", 0),
+                                if (im == null) null else ImgInfo(im.optString("id"), im.optInt("w"), im.optInt("h"), im.optInt("size"))))
                             lastId = id
                             added = true
                         }
@@ -2008,7 +2016,9 @@ class MainActivity : Activity() {
                 n.setPadding(dp(12), 0, dp(6), dp(2))
                 row.addView(n, LinearLayout.LayoutParams(-2, -2))
             }
-            row.addView(tv, LinearLayout.LayoutParams(-2, -2))
+            val photo = m.image
+            if (photo != null) row.addView(imageBubble(photo, mine))
+            else row.addView(tv, LinearLayout.LayoutParams(-2, -2))
             if (!sameAsNext && m.ts > 0) {
                 val t = TextView(this@MainActivity)
                 t.text = timeFmt.format(Date(m.ts * 1000))
@@ -2341,6 +2351,10 @@ class MainActivity : Activity() {
         if (requestCode == 77 && resultCode == RESULT_OK) {
             val uri = data?.data
             if (uri != null) uploadAvatar(uri)
+        }
+        if (requestCode == 78 && resultCode == RESULT_OK) {
+            val uri = data?.data
+            if (uri != null) sendPhoto(uri)
         }
     }
 
@@ -2934,6 +2948,225 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------- photos in chats ----------
+
+    private lateinit var chatTray: LinearLayout
+    private val downloading = HashSet<String>()
+    private val imgBitmaps = object : LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean = size > 12
+    }
+
+    // Photos live in the app's own temporary files (never in the phone's gallery)
+    private fun imageDir(): File {
+        val d = File(cacheDir, "chat_images")
+        d.mkdirs()
+        return d
+    }
+
+    private fun imageFile(id: String) = File(imageDir(), "$id.jpg")
+
+    // Old downloaded photos are cleared out after a week
+    private fun pruneImageCache() {
+        try {
+            val cutoff = System.currentTimeMillis() - 7L * 24 * 3600 * 1000
+            imageDir().listFiles()?.forEach { if (it.lastModified() < cutoff) it.delete() }
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun toggleTray() {
+        if (chatTray.visibility == View.VISIBLE) {
+            chatTray.visibility = View.GONE
+        } else {
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                .hideSoftInputFromWindow(chatView.windowToken, 0)
+            chatTray.visibility = View.VISIBLE
+        }
+    }
+
+    private fun pickPhoto() {
+        chatTray.visibility = View.GONE
+        val i = Intent(Intent.ACTION_GET_CONTENT)
+        i.type = "image/*"
+        startActivityForResult(Intent.createChooser(i, "Choose a photo"), 78)
+    }
+
+    // Reads a photo, turns it the right way up and shrinks it so its longest side is maxSide
+    private fun loadScaled(uri: Uri, maxSide: Int): Bitmap {
+        val bounds = BitmapFactory.Options()
+        bounds.inJustDecodeBounds = true
+        contentResolver.openInputStream(uri)!!.use { BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
+        val opts = BitmapFactory.Options()
+        opts.inSampleSize = sample
+        var bmp = contentResolver.openInputStream(uri)!!.use { BitmapFactory.decodeStream(it, null, opts) }!!
+        var orient = 1
+        try {
+            contentResolver.openInputStream(uri)!!.use {
+                orient = android.media.ExifInterface(it).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)
+            }
+        } catch (e: Exception) {
+        }
+        val m = Matrix()
+        when (orient) {
+            6 -> m.postRotate(90f)
+            3 -> m.postRotate(180f)
+            8 -> m.postRotate(270f)
+        }
+        if (!m.isIdentity) bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        val longest = maxOf(bmp.width, bmp.height)
+        if (longest > maxSide) {
+            val f = maxSide.toFloat() / longest
+            bmp = Bitmap.createScaledBitmap(bmp, (bmp.width * f).toInt(), (bmp.height * f).toInt(), true)
+        }
+        return bmp
+    }
+
+    private fun sendPhoto(uri: Uri) {
+        val who = chatWith ?: return
+        if (who == "sys") return
+        toast("Sending photo\u2026")
+        val base = if (server.startsWith("http")) server else "http://$server"
+        val tok = token
+        Thread {
+            var error = ""
+            try {
+                val bmp = loadScaled(uri, 1280)
+                val out = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                val bytes = out.toByteArray()
+                val target = if (who.startsWith("g:")) "group=" + who.substring(2) else "to=" + Uri.encode(who)
+                val c = URL(base + "/media/send?" + target + "&w=" + bmp.width + "&h=" + bmp.height).openConnection() as HttpURLConnection
+                c.requestMethod = "POST"
+                c.connectTimeout = 10000
+                c.readTimeout = 40000
+                c.doOutput = true
+                c.setFixedLengthStreamingMode(bytes.size)
+                c.setRequestProperty("Authorization", "Bearer $tok")
+                c.setRequestProperty("Content-Type", "image/jpeg")
+                c.outputStream.use { it.write(bytes) }
+                val code = c.responseCode
+                val text = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.readText() ?: "{}"
+                c.disconnect()
+                val j = try { JSONObject(text) } catch (e: Exception) { JSONObject() }
+                if (code == 200) {
+                    // keep our own copy so it shows right away (the sender never needs to download it)
+                    imageFile(j.getString("media")).writeBytes(bytes)
+                } else {
+                    error = j.optString("error", "Couldn't send the photo")
+                }
+            } catch (e: Exception) {
+                error = "Couldn't send the photo"
+            }
+            ui.post {
+                if (error.isNotEmpty()) toast(error)
+                poll()
+            }
+        }.start()
+    }
+
+    private fun sizeText(bytes: Int): String =
+        if (bytes >= 1000000) String.format("%.1f MB", bytes / 1000000.0) else (bytes / 1000).toString() + " KB"
+
+    private fun cachedBitmap(id: String, file: File): Bitmap? {
+        imgBitmaps[id]?.let { return it }
+        return try {
+            val b = BitmapFactory.Options()
+            b.inJustDecodeBounds = true
+            BitmapFactory.decodeFile(file.path, b)
+            var sample = 1
+            while (b.outWidth / (sample * 2) >= 900) sample *= 2
+            val o = BitmapFactory.Options()
+            o.inSampleSize = sample
+            val bmp = BitmapFactory.decodeFile(file.path, o)
+            if (bmp != null) imgBitmaps[id] = bmp
+            bmp
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    // A photo in the chat: the picture once it's on this phone, otherwise a download button
+    private fun imageBubble(img: ImgInfo, mine: Boolean): View {
+        val maxW = (resources.displayMetrics.widthPixels * 0.6f).toInt()
+        val ratio = if (img.w > 0 && img.h > 0) img.h.toFloat() / img.w else 0.75f
+        val h = (maxW * ratio).toInt().coerceIn(dp(100), (resources.displayMetrics.heightPixels * 0.45f).toInt())
+        val r = dp(18).toFloat()
+        val box = FrameLayout(this)
+        box.layoutParams = LinearLayout.LayoutParams(maxW, h)
+        box.background = GradientDrawable().apply {
+            setColor(if (mine) cAccent else Color.parseColor("#ECECF2"))
+            cornerRadius = r
+        }
+        box.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, r)
+            }
+        }
+        box.clipToOutline = true
+
+        val file = imageFile(img.id)
+        val bmp = if (file.exists()) cachedBitmap(img.id, file) else null
+        if (bmp != null) {
+            val iv = ImageView(this)
+            iv.setImageBitmap(bmp)
+            iv.scaleType = ImageView.ScaleType.CENTER_CROP
+            box.addView(iv, FrameLayout.LayoutParams(-1, -1))
+        } else if (downloading.contains(img.id)) {
+            box.addView(ProgressBar(this), FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
+        } else {
+            val col = LinearLayout(this)
+            col.orientation = LinearLayout.VERTICAL
+            col.gravity = Gravity.CENTER
+            val btn = ImageView(this)
+            btn.setImageResource(R.drawable.ic_download)
+            btn.scaleType = ImageView.ScaleType.FIT_CENTER
+            btn.setPadding(dp(14), dp(14), dp(14), dp(14))
+            btn.background = circleBg(cDialog)
+            btn.setOnClickListener { downloadImage(img) }
+            col.addView(btn, LinearLayout.LayoutParams(dp(56), dp(56)))
+            val label = TextView(this)
+            label.text = sizeText(img.size)
+            label.textSize = 12f
+            label.typeface = fSemi
+            label.setTextColor(if (mine) Color.WHITE else cSub)
+            label.setPadding(0, dp(6), 0, 0)
+            col.addView(label)
+            box.addView(col, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        }
+        return box
+    }
+
+    private fun downloadImage(img: ImgInfo) {
+        if (downloading.contains(img.id)) return
+        downloading.add(img.id)
+        chatAdapter.notifyDataSetChanged()
+        val base = if (server.startsWith("http")) server else "http://$server"
+        val tok = token
+        Thread {
+            var ok = false
+            try {
+                val c = URL(base + "/media?id=" + img.id).openConnection() as HttpURLConnection
+                c.connectTimeout = 8000
+                c.readTimeout = 20000
+                c.setRequestProperty("Authorization", "Bearer $tok")
+                if (c.responseCode == 200) {
+                    val tmp = File(imageDir(), img.id + ".part")
+                    c.inputStream.use { input -> tmp.outputStream().use { out -> input.copyTo(out) } }
+                    ok = tmp.renameTo(imageFile(img.id))
+                }
+                c.disconnect()
+            } catch (e: Exception) {
+            }
+            ui.post {
+                downloading.remove(img.id)
+                if (!ok) toast("Couldn't download the photo")
+                chatAdapter.notifyDataSetChanged()
+            }
+        }.start()
+    }
+
     // ---------- Archived chats / Ignored chats / Archived groups ----------
 
     private inner class BoxAdapter : BaseAdapter() {
@@ -3381,7 +3614,7 @@ class MainActivity : Activity() {
         plus.setImageResource(R.drawable.ic_plus)
         plus.scaleType = ImageView.ScaleType.CENTER
         plus.background = circleBg(cAccent)
-        plus.setOnClickListener { soon("Attachments") }
+        plus.setOnClickListener { toggleTray() }
 
         val input = EditText(this)
         input.hint = "Message"
@@ -3390,6 +3623,7 @@ class MainActivity : Activity() {
         input.setTextColor(Color.BLACK)
         input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         input.maxLines = 4
+        input.setOnClickListener { chatTray.visibility = View.GONE }
         input.setPadding(dp(18), dp(10), dp(18), dp(10))
         input.background = GradientDrawable().apply {
             setColor(Color.WHITE)
@@ -3427,6 +3661,52 @@ class MainActivity : Activity() {
         chatBottom = bottom
         chatView.addView(bottom)
 
+        // the attachment tray under the message box (opened with the + button)
+        chatTray = LinearLayout(this)
+        chatTray.orientation = LinearLayout.VERTICAL
+        chatTray.setBackgroundColor(cDialog)
+        chatTray.setPadding(dp(8), dp(12), dp(8), dp(10))
+        chatTray.visibility = View.GONE
+        val trayItems = listOf<Triple<String, Int, () -> Unit>>(
+            Triple("Gallery", R.drawable.ic_att_gallery) { pickPhoto() },
+            Triple("Camera", R.drawable.ic_att_camera) { soon("Camera") },
+            Triple("File", R.drawable.ic_att_file) { soon("Files") },
+            Triple("Gift", R.drawable.ic_att_gift) { soon("Gifts") },
+            Triple("Poll", R.drawable.ic_att_poll) { soon("Polls") },
+            Triple("Text effects", R.drawable.ic_att_text) { soon("Text effects") },
+            Triple("Voice note", R.drawable.ic_att_mic) { soon("Voice notes") },
+            Triple("Stickers", R.drawable.ic_att_sticker) { soon("Stickers") }
+        )
+        for (rowNo in 0 until 2) {
+            val trayRow = LinearLayout(this)
+            trayRow.orientation = LinearLayout.HORIZONTAL
+            for (colNo in 0 until 4) {
+                val (label, icon, action) = trayItems[rowNo * 4 + colNo]
+                val cell = LinearLayout(this)
+                cell.orientation = LinearLayout.VERTICAL
+                cell.gravity = Gravity.CENTER_HORIZONTAL
+                cell.setPadding(0, dp(4), 0, dp(4))
+                val circle = ImageView(this)
+                circle.setImageResource(icon)
+                circle.scaleType = ImageView.ScaleType.FIT_CENTER
+                circle.setPadding(dp(16), dp(16), dp(16), dp(16))
+                circle.background = circleBg(cGray)
+                circle.setOnClickListener { action() }
+                cell.addView(circle, LinearLayout.LayoutParams(dp(62), dp(62)))
+                val name = TextView(this)
+                name.text = label
+                name.textSize = 14f
+                name.typeface = fBold
+                name.setTextColor(cGray)
+                name.gravity = Gravity.CENTER
+                name.setPadding(0, dp(4), 0, 0)
+                cell.addView(name)
+                trayRow.addView(cell, LinearLayout.LayoutParams(0, -2, 1f))
+            }
+            chatTray.addView(trayRow)
+        }
+        chatView.addView(chatTray)
+
         chatReadOnly = TextView(this)
         chatReadOnly.text = "Only System can post here"
         chatReadOnly.textSize = 14f
@@ -3456,6 +3736,7 @@ class MainActivity : Activity() {
         chatAvatarHolder.removeAllViews()
         setChatAvatar(key, title)
         callBtn.visibility = if (key == "sys") View.GONE else View.VISIBLE
+        chatTray.visibility = View.GONE
         videoBtn.visibility = if (key == "sys") View.GONE else View.VISIBLE
         val box = when {
             key == "sys" -> ""
