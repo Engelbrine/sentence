@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "981947817085",
+    "project_id": "sentence-b28d5",
+    "storage_bucket": "sentence-b28d5.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:981947817085:android:7f876d2063f0e0fab76514",
+        "android_client_info": {
+          "package_name": "com.engel.chat"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAA38W5ZH--RdR02AeT-3wofo1AhnRX5eM"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
