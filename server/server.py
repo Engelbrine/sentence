@@ -138,7 +138,8 @@ def push(keys, data):
         else:
             print("[call] NO ring sent: %s has no phone registered for push (they must open the app once, logged in, with the Firebase build)" % who)
     if tokens:
-        data = {k: str(v)[:600] for k, v in data.items()}
+        # Google reserves some key names (like "from") and rejects the whole message if they appear
+        data = {("sender" if k == "from" else k): str(v)[:600] for k, v in data.items()}
         threading.Thread(target=send_all, args=(tokens, data), daemon=True).start()
 
 
