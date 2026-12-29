@@ -48,7 +48,7 @@ class MessagingService : FirebaseMessagingService() {
         val body = d["body"] ?: ""
         when (type) {
             "chat" -> {
-                val from = d["from"] ?: ""
+                val from = d["sender"] ?: d["from"] ?: ""
                 Notifier.show(this, "messages", from.hashCode(), title, body, mapOf("chat" to from))
             }
             "group" -> {
@@ -68,11 +68,11 @@ class MessagingService : FirebaseMessagingService() {
                 Notifier.show(this, "calls", "call".hashCode(), title, body, mapOf("call_id" to (d["call_id"] ?: "")), true)
             }
             "missed_call" -> {
-                val from = d["from"] ?: ""
+                val from = d["sender"] ?: d["from"] ?: ""
                 Notifier.show(this, "messages", ("missed:" + from).hashCode(), title, body, mapOf("chat" to from))
             }
             "request" -> {
-                val from = d["from"] ?: ""
+                val from = d["sender"] ?: d["from"] ?: ""
                 Notifier.show(this, "requests", ("req:" + from).hashCode(), title, body, mapOf("requests" to "1"))
             }
         }
